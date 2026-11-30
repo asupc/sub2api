@@ -560,3 +560,44 @@
   - 前端：i18n 完整性、`vue-tsc --noEmit`、`vite build` 通过（产物写入 `backend/internal/web/dist/`）；全量 `vitest run` 299 文件 / 2428 用例全部通过（修正 `AccountsView.sparkShadow` 断言后复跑）。
   - 版本号一致性：`describe 0f66714` → `v0.2.25`；`backend/cmd/server/VERSION`=0.2.25；`backend/scripts/resolve-version.sh`=0.2.25。
 - **合并影响**：支付链路与 en 语言包零变更（`git status` 复核）；高冲突面（`openai_gateway_{cc_pipeline,forward,passthrough,grok}.go`、`upstream_models.go`、`api_key_service.go`、账号/计费/调度）已按上表合入——二开三平台（workbuddy/qoder/trae）与 OpenCode 回放等本地语义在干净合并中均保留；下轮同步沿用。
+
+### 同步 v0.2.26（2026-11-30）
+
+- **区间与规模**：`0f66714 → f53641e`（78 提交 / 201 文件，+10030/-1110）。上游 `pull --ff-only` + `fetch --tags` 成功；`describe` → `v0.2.26`，与 `backend/cmd/server/VERSION`（0.2.26）一致。二开侧：90 文件直接覆盖、66 文件三路合并（49 自动、17 冲突手工裁决）、33 个上游新增文件并入（`docs/changes/*` 被 `.gitignore` 忽略不入库）、2 个针对已裁页面的新增 spec 跳过；5 个 `MISSING_IN_SO` 上游修改文件跳过（OAuth 建号表单 + spec、`ProxySelector.vue`、`ChannelsView.vue`、`ProxiesView.vue`）；4 个 en 语言包文件与 `VERSION` 走跳过/单独处理。
+- **同步功能（按主题）**：
+  - **协议转换（`pkg/apicompat`）**：AI Studio 工具调用历史补 Gemini thought signature；`ResponsesInputItem` 接受 JSON 对象形式的 arguments；工具调用后合并 assistant commentary；无 index 的并行工具调用保持独立；Chat→Responses 在 length 截断时以 `response.incomplete` 收尾；保留 Anthropic URL 图片源；跨 delta 拆分的工具名复原；独立 terminal context 归一；空 metadata 后保留流式 usage。
+  - **模型/effort（OpenAI 族）**：Anthropic 桥默认 DeepSeek effort=high（客户端显式值不变）；Kimi K3.1 Pro 识别、选项与内置参考价；同步 Codex v0.172.0 基础提示词并补 5.6/6.0 模板；API key 账号可在 raw Chat Completions 开启 `reasoning_content`；GPT-5.6 保留 max；Sol 工具请求在仅 Chat 账号上 failover；Codex/Command Code 图片输入模型声明。
+  - **Antigravity**：QUOTA_EXHAUSTED 429 立即冷却并换号；保留小数额度利用率；最终重试重置后正确冷却；Claude 转换尊重分组 `mcp_xml_inject`；无版本系统身份 opener；上游选择 Gemini 流摘要；js-genai<1.32 跳过 SSE 注释保活；并行工具结果置于媒体前；展示本地 Antigravity 用量。
+  - **网关健壮性**：原生 Anthropic 流保留 `message_start` 已上报 `output_tokens`；Responses 桥与 chat completions 采样 Claude usage；`thinking_tokens` 记为 `reasoning_tokens`；降低大请求分配与驻留；跨 failover 累计 SSE keepalive 字节；传输不可达更快换号；长转发后不覆盖 sticky rebind；OpenCode session hints 保持合法 JSON；OpenCode `User-Agent` 升至 1.19.6 并支持环境变量覆盖。
+  - **审核/风控**：审核 Anthropic URL 图片源；收紧图片安全检测与展示；图片安全系统拒绝写入风控中心；异步审核队列按需分配。
+  - **账号/用量/管理台**：管理用量表与导出新增可切换用户名列；渠道可选向用户显示实际响应模型；代理列表展示出口 IP 与最近检测时间；今日统计与用量趋势展示上游错误次数；账号弹窗展示代理账号数；自动刷新时重取 Claude/Gemini 用量单元；用量 token/费用与帮助提示固定在视口内；MCP 授权下拉改用公共 `Select`；第三方首登建号表单不再按全局邮箱验证开关隐藏验证码。
+  - **构建**：Go 1.27.4（标准库安全修复）。
+- **冲突裁决（17 文件）**：
+  - `cmd/server/wire_gen.go`：采用上游 `ProvideAccountUsageService(..., opsService)` 参数，同时保留二开 `accountUsageService.SetAccountDailyCreditRepository(...)` setter 接线。
+  - `handler/usage_handler.go`：并入上游 `userUsageLogs` 辅助（渠道暴露 response_model），但去掉 `.Localized(...)`（二开仅 zh，`dto` 已无该方法）。
+  - `service/account_usage_service.go`：`WindowStats` 同时保留二开 `Credits` 与上游 `UpstreamErrors`；单账号统计改用上游 `result` 命名并保留积分查询，再调用 `attachTodayUpstreamErrors`；批量路径同时调用 `attachAccountDailyCredits` 与 `attachTodayUpstreamErrors`。
+  - `service/openai_compat_model.go`：恢复上游 `openAICompatAnthropicReasoningEffort`（新增「无显式 effort 的 DeepSeek → high」分支），但底层 `normalizeOpenAIReasoningEffortForModel` 维持二开「显式值原样透传、不按模型静默降级」语义。
+  - `service/openai_gateway_cc_pipeline.go`：保留二开 trae/qoder/workbuddy 出站体重写，在其前并入上游 `ensureGeminiChatThoughtSignatures`。
+  - `service/openai_gateway_chat_completions_raw.go`：保留二开「按 `expandSSEDataLine` 拆分后的逐行处理」，函数名随上游改为 `applyRawChatCompletionsReasoningCompatSSELine`。
+  - `service/antigravity_quota_fetcher.go` 及其测试：保留二开 `retrieveUserQuotaSummary` 额度组重构；上游针对旧 `fetchAvailableModels` 模型循环的小数化改动已被该重构取代，不重新引入。
+  - `service/openai_gpt56_max_test.go`：二开 effort 全透传语义，故 Kimi K3.1 用例断言 `max`；上游「未知 K3.1 降为 xhigh / gpt-5.5 降为 xhigh」用例不适用，移除。
+  - `service/openai_oauth_model_support_test.go`：合并双方可服务模型清单，新增 `k3.1`、`k3.1-pro-preview`。
+  - `frontend/src/components/account/AccountUsageCell.vue`：保留二开额度组行渲染，补上游 `precise-percent` 以显示小数利用率。
+  - `frontend/src/i18n/locales/zh/admin/resources.ts`：维持二开已删除的 `proxies` 文案块。
+  - `frontend/src/types/index.ts`：维持 `Proxy`/`ProxyAccountSummary`/`ProxyQualityCheck*` 已删，同时在 `WindowStats` 并入上游 `upstream_errors`。
+  - `frontend/src/views/admin/AccountsView.vue`：不恢复代理加载与 `:proxies` prop（代理管理永久裁剪），保留二开 `:default-platform`。
+  - `frontend/src/views/admin/__tests__/AccountsView.sparkShadow.spec.ts`：采用上游 `HelpTooltip` 类断言（`inline-flex items-center align-middle -ml-1`）。
+  - `frontend/src/views/auth/MCPOAuthAuthorizeView.vue`：不恢复步骤验证弹窗（TOTP/step-up 永久裁剪），并入上游公共 `Select`。
+  - `frontend/src/views/auth/__tests__/MCPOAuthAuthorizeView.spec.ts`：删除二开已移除的 step-up 用例及对已删 `TotpStepUpDialog.vue` 的 mock。
+- **二开适配（因本地裁剪/重构导致的差异）**：
+  - `internal/handler/usage_handler_apikey_stats_test.go`：`NewUsageHandler` 新增 `channelService` 参数，补 `nil`。
+  - `service/openai_gateway_messages.go`、`service/openai_gateway_messages_chat_fallback.go`：恢复调用 `openAICompatAnthropicReasoningEffort`，使上游新增的 DeepSeek 默认 effort 用例在二开 Messages 桥生效。
+  - `frontend/src/components/account/__tests__/AccountUsageCell.spec.ts`：二开裁掉 `isOfficialGeminiBaseUrl`（显式缓存裁剪，见 2026-11-xx 记录），第三个 relay base_url 切换会重建刷新键 → 断言改为重新拉取一次。
+  - `frontend/src/views/admin/__tests__/AccountsView.lite.spec.ts`：删除上游新增的 4 个代理计数用例（代理管理永久裁剪）。
+- **跳过项**：`frontend/src/i18n/locales/en/admin/{accounts,channels,resources}.ts`、`en/dashboard.ts`（en 语言包永久跳过，对应 zh 文案已并入）；`frontend/src/components/auth/PendingOAuthCreateAccountForm.vue` 与其 spec、`components/common/ProxySelector.vue`、`views/admin/ChannelsView.vue`、`views/admin/ProxiesView.vue`（OAuth 登录/代理/渠道页永久裁剪，`MISSING_IN_SO`）；`views/admin/__tests__/ChannelsView.exposeResponseModel.spec.ts`、`components/common/__tests__/ProxySelector.accountCount.spec.ts`（前述页面的新增测试，跳过）。
+- **依赖/构建链**：`go.mod`/`go.sum` 本区间零变更；无 ent schema、无迁移、`package.json`/`pnpm-lock.yaml` 零变更；Go 工具链按上游提交升至 1.27.4；`UPSTREAM-BASE`=`f53641e53c8da5efd959595c1eac696bdc0a3a57`，`VERSION`=0.2.26。
+- **验证**：
+  - 后端：`go build ./...`、`go vet ./...`、`gofmt` 通过。`go test -tags=unit ./...` 失败集合与基线一致（11 项：CLAUDE.md 记录的 10 项 + `TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort`；后者在 HEAD 干净 worktree 复核同样失败，属存量）。本轮修复的 `TestMessagesDeepSeekDefaultEffort` 定向全绿。
+  - 前端：本机无 pnpm，改用 `node node_modules/{vue-tsc,vitest,vite}` 等价执行——`vue-tsc --noEmit`、`vue-tsc -b` 通过；i18n 完整性检查通过；全量 `vitest run` 301 文件 / 2464 用例全部通过；`vite build` 通过，产物写入 `backend/internal/web/dist/`（已 gitignore）。
+  - 版本号一致性：`describe f53641e` → `v0.2.26`；`backend/cmd/server/VERSION`=0.2.26；`backend/scripts/resolve-version.sh` 输出 0.2.26。
+- **合并影响**：支付链路与 en 语言包零变更（`git status` 复核）；高冲突面（`openai_gateway_cc_pipeline.go`、`openai_gateway_chat_completions_raw.go`、`account_usage_service.go`、`usage_handler.go`、`antigravity_quota_fetcher.go`、账号/计费/调度与前端账号页）已按上表保留二开语义（三平台出站重写、逐行 SSE 处理、额度组渲染、代理/OAuth/step-up 裁剪）；下轮同步沿用。

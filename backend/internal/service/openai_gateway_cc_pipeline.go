@@ -256,6 +256,8 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// 字段，上游 400 "The `reasoning_content` in the thinking mode must be
 	// passed back to the API"。在共用出站点补空格占位，真实明文不覆盖。
 	body = ensureDeepSeekChatReasoningPlaceholders(account, body)
+	// AI Studio rejects replayed tool calls without a Gemini thought signature.
+	body = ensureGeminiChatThoughtSignatures(account, body)
 	// trae：请求体改写为 llm_utils_chat 形态（三条 raw CC 路径共用出站点，
 	// 在此收敛可同时覆盖 CC / Responses / Anthropic 入站）。
 	if account.Platform == PlatformTrae {

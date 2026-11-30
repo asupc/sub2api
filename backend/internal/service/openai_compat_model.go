@@ -124,3 +124,28 @@ func openAIReasoningEffortToClaudeOutputEffort(effort string) string {
 		return ""
 	}
 }
+
+// openAICompatAnthropicReasoningEffort resolves the effort emitted by the
+// Anthropic bridge after the final upstream model is known. Anthropic's max is
+// normally translated to OpenAI xhigh, but GPT-5.6 accepts the original max
+// value on Responses and Chat Completions.
+func openAICompatAnthropicReasoningEffort(req *apicompat.AnthropicRequest, upstreamModel, convertedEffort string) string {
+	if convertedEffort == "none" {
+		return convertedEffort
+	}
+	if req == nil || req.OutputConfig == nil || strings.TrimSpace(req.OutputConfig.Effort) == "" {
+		// Without a client preference the bridge sends medium. DeepSeek's scale
+		// is low/high/max and has no medium, so send DeepSeek's default instead.
+		if convertedEffort == "medium" && isDeepSeekCodexModel(upstreamModel) {
+			return deepSeekDefaultReasoningEffort
+		}
+		return convertedEffort
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.OutputConfig.Effort), "max") {
+		return convertedEffort
+	}
+	if normalized := normalizeOpenAIReasoningEffortForModel(req.OutputConfig.Effort, upstreamModel); normalized != "" {
+		return normalized
+	}
+	return convertedEffort
+}

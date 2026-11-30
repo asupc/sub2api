@@ -74,6 +74,8 @@ func TestNormalizeOpenAIReasoningEffortPassesThrough(t *testing.T) {
 		{name: "cn 命名空间 DeepSeek Flash 保留 max", raw: "max", model: "cn:deepseek-flash", want: "max"},
 		{name: "cn 命名空间 GPT-5.6 Sol 保留 max", raw: "max", model: "cn:gpt-5.6-sol", want: "max"},
 		{name: "未知命名空间模型同样透传 max", raw: "max", model: "cn:step-5-preview", want: "max"},
+		{name: "Kimi K31 Pro 保留 max", raw: "max", model: "k3.1-pro", want: "max"},
+		{name: "Kimi K31 Highspeed 保留 max", raw: "max", model: "kimi/k3.1-pro-highspeed", want: "max"},
 		{name: "旧 GPT 模型同样透传 max", raw: "max", model: "gpt-5.5", want: "max"},
 		{name: "xhigh 原样保留", raw: "xhigh", model: "gpt-5.5", want: "xhigh"},
 	}
