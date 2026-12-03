@@ -601,3 +601,34 @@
   - 前端：本机无 pnpm，改用 `node node_modules/{vue-tsc,vitest,vite}` 等价执行——`vue-tsc --noEmit`、`vue-tsc -b` 通过；i18n 完整性检查通过；全量 `vitest run` 301 文件 / 2464 用例全部通过；`vite build` 通过，产物写入 `backend/internal/web/dist/`（已 gitignore）。
   - 版本号一致性：`describe f53641e` → `v0.2.26`；`backend/cmd/server/VERSION`=0.2.26；`backend/scripts/resolve-version.sh` 输出 0.2.26。
 - **合并影响**：支付链路与 en 语言包零变更（`git status` 复核）；高冲突面（`openai_gateway_cc_pipeline.go`、`openai_gateway_chat_completions_raw.go`、`account_usage_service.go`、`usage_handler.go`、`antigravity_quota_fetcher.go`、账号/计费/调度与前端账号页）已按上表保留二开语义（三平台出站重写、逐行 SSE 处理、额度组渲染、代理/OAuth/step-up 裁剪）；下轮同步沿用。
+
+### 同步 v0.2.27（2026-12-03）
+
+- **区间与规模**：`f53641e → 6679025`（46 提交 / 197 文件，+10281/-904）。上游 `pull --ff-only` + `fetch --tags` 成功；`describe` → `v0.2.27`，与 `backend/cmd/server/VERSION`（0.2.27）一致。二开侧：93 文件直接覆盖、56 文件三路合并（44 自动、12 冲突手工裁决）、37 个上游新增文件并入、1 个赞助商图片随上游删除、10 个 `MISSING_IN_SO` 跳过、3 个 README 跳过。
+- **同步功能（按主题）**：
+  - **审核/风控**：内容审核新增「排除账户豁免」机制（`content_moderation_accounts` 仓储/服务、管理端接口、`RiskControlExcludedAccountsSelector`、`content_moderation_account_gate.go`）并加同步前置拦截快路径（`content_moderation_fastpath.go`）；审核后台 worker 增加 `Stop` 便于停机；WS/桥接/passthrough/HTTP+WS 上游路径统一剥离安全审查详情（按已解析 SSE 事件类型），失败事件也不再把审查详情暴露给客户端。
+  - **OpenAI / Codex 网关**：WebSocket 字符串输入转消息列表；Codex catalog ETag 与 `codex.response.metadata` 同步、缩短 TTL 并对无上游清单清空；Codex 未知 agent context 保留 `browser_tabs` 标签、无 `call_id` 归一；分组新增「保留上游隐藏的 Codex 自动模式」开关；API-key 账号可在 Chat Completions 发送隔离 session id；上游连接在首字节前重置时同账号重试一次；限流/池冷却错误返回 `Retry-After`（新增 `gateway.retry_after_max_seconds`，默认 300）；WS HTTP 桥回放历史加界；Codex 目录回放历史在 resize 不匹配时丢弃。
+  - **Antigravity / Gemini**：会话中段的 system 消息原位保留以维持 prompt 前缀缓存；Gemini 工具参数只发送 Vertex Schema 字段（非 Vertex 关键字转 description 约束提示，`oneOf` 折为 `anyOf`）；Antigravity 端点与 429 冷却 env 透传 Compose；刷新令牌导入保留 Antigravity 选项。
+  - **调度/计费**：调度缓存跳过重写未变更账号；simple 模式支持可选分组隔离（`simple_mode.group_isolation`）；保留 Grok `subscription_tier`；Gemini 4 Argon/Carbon 改为正式价（$4/$20/$0.20，Priority 1.8x）；手动重置消耗最早过期的重置额度；管理端 Excel 导出图片费用拆分数值列。
+  - **搜索/杂项**：Tavily 改用 Bearer 鉴权；管理端 Web Search 测试展示失败原因；`max_tokens` 保持在 Responses 思考预算之上；golang.org/x/image 升至 v0.45.0。
+- **冲突裁决（12 文件）**：
+  - `handler/security_audit_errors.go`：采用上游 `googleErrorWithType(c, status, code, "", msg)` 与 `SetOpsLocalErrorType(c, errType, code)`；二开把 `googleError` 降级为纯 4xx 分类、Google 错误体无 type 字段的二开语义随 `googleErrorWithType` 保留。
+  - `pkg/antigravity/request_transformer.go`：保留二开 `partsContainFunctionResponse`/`partsThoughtOnly`，并入上游 `trimSystemTextParts`/`systemReminderParts`/`isPlainTextPart`（会话中段 system 消息原位保留）。
+  - `service/gemini_messages_compat_service.go`：工具 Schema 清洗以**上游 Vertex 字段白名单**为准（`vertexSchemaFields`/`vertexSchemaFormats` + description 约束提示），删除二开 `geminiUnsupportedSchemaKeywords` 黑名单与 `flattenAllOfSchema`/`normalizeOneOfSchema`/`normalizePrefixItemsSchema`/`cloneJSONValue`/`jsonArrayContainsValue` 预处理（上游统一改为「丢字段 + 写提示」，`oneOf` 仍折 `anyOf`；二开此前的合并/折叠属于更激进改写，本次收口为上游口径）；同时把该服务里残留的 `s.hydrateSelectedAccount(ctx, selected)` 修正为 `s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, selected)`（v0.2.26 已迁移到快照服务，二开自研选择路径漏改导致编译失败）。
+  - `service/gemini_messages_compat_service_test.go`：保留二开「关键字在任意深度都不出现」的严格断言，并入上游 description 约束提示断言与 `oneOf→anyOf` 断言。
+  - `service/gemini_carbon_pricing_test.go`：采用上游正式价（`24.2*1.8`），删除对二开已裁方法 `CacheStoragePricePerTokenHour` 的断言（二开显式缓存链路裁剪）。
+  - `frontend/src/components/account/CreateAccountModal.vue`：保留二开三平台 `isOpsPlatform` 设备流建号分支与 Antigravity `buildAntigravityExtra()`；不恢复 `proxy_id`（代理管理永久裁剪），并入上游账号级自动停调阈值（`createSchedulingThresholdOverride*`/`submitsViaGenericApiKeyPath`）。
+  - `frontend/src/views/admin/RiskControlView.vue`：不恢复 `ProxySelector`（代理永久裁剪），并入 `RiskControlExcludedAccountsSelector`。
+  - `frontend/src/views/user/UsageView.vue`：保留二开「统计卡/图表已拆到 usage-stats 页」的紧凑布局，不引入 `UsageStatsCards`/`loadStats`；并入上游 `errorReqSeq` 竞态防护；删除随统计卡一并失效的 `chartReqSeq`/`statsReqSeq`。
+  - `frontend/src/views/user/__tests__/UsageView.spec.ts`：保留二开「不请求 stats/snapshot」的首屏断言，并入上游错误页竞态用例。
+  - `README.md`/`README_CN.md`/`README_JA.md`：赞助商内容整体跳过（二开不维护上游广告位，保持 HEAD）。
+- **二开适配**：
+  - `service/gemini_tool_compat_test.go`（二开自研）：按上游新口径改断言——`allOf`/`prefixItems`/`propertyNames` 不再合并/折叠，改为断言 description 约束提示存在；`additionalProperties`/`oneOf` 仍不得出现。
+  - `internal/service/gemini_messages_tool_schema_test.go`（上游新增）：直接采用，二开实现已对齐上游白名单后全绿。
+- **跳过项**：`frontend/src/i18n/locales/en/admin/{accounts,channels,overview}.ts`、`en/dashboard.ts`（en 永久跳过）；`.github/release-tools/*`、`.github/workflows/release.yml`（二开无 CI 目录）；`backend/internal/handler/gemini_cached_contents_handler.go`、`backend/internal/service/gemini_models_endpoints.go`（显式缓存/模型端点链路已裁，`MISSING_IN_SO`）；`assets/partners/logos/NiuProxy.jpg`（上游删除，二开 README 无引用，同步删除）；README×3 赞助商段（见上）。
+- **依赖/构建链**：`golang.org/x/image` 0.41.0 → 0.45.0（`go mod tidy` 后 go.mod/go.sum 各 1 处）；无 ent schema、无迁移、`package.json`/`pnpm-lock.yaml` 零变更；Go 工具链仍为 1.27.4。
+- **验证**：
+  - 后端：`go build ./...`、`go vet ./...` 通过；改动文件 `gofmt` 干净（存量 31 处均为三平台/antigravity 文件，与本次无关）。`go test -tags=unit ./...` 失败集合与基线一致（11 项：CLAUDE.md 记录的 10 项 + `TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort`）。
+  - 前端：本机无 pnpm，改用 `node node_modules/{vue-tsc,vitest,vite}` 等价执行——`vue-tsc --noEmit`、`vue-tsc -b` 通过；i18n 完整性检查通过；全量 `vitest run` 303 文件 / 2480 用例全部通过；`vite build` 通过，产物写入 `backend/internal/web/dist/`（已 gitignore）。
+  - 版本号一致性：`describe 6679025` → `v0.2.27`；`backend/cmd/server/VERSION`=0.2.27；`backend/scripts/resolve-version.sh` 输出 0.2.27。
+- **合并影响**：支付链路与 en 语言包零变更（`git status` 复核）；高冲突面（`openai_gateway_cc_pipeline.go` 仅新增 session id 头、`openai_gateway_forward.go` 连接重置重试、`gemini_messages_compat_service.go` 工具 Schema 清洗、`CreateAccountModal.vue`、用户 `UsageView.vue`）已按上表保留二开语义（三平台出站重写、代理/OAuth/step-up 裁剪、统计页拆分）；下轮同步沿用。

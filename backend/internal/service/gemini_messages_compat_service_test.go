@@ -589,30 +589,22 @@ func TestCleanToolSchema_NormalizesConstAndExamplesAtNestedSchemaNodes(t *testin
 	require.NotContains(t, secondBranch, "examples")
 }
 
-func TestCleanToolSchema_TraversesRetainedSchemaValuedKeywords(t *testing.T) {
+func TestCleanToolSchema_DropsNonVertexSchemaValuedKeywordsIntoDescription(t *testing.T) {
 	schema := map[string]any{
 		"type": "object",
 		"additionalItems": map[string]any{
-			"type":     "string",
-			"const":    "additional",
-			"examples": []any{"additional example"},
+			"type":  "string",
+			"const": "additional",
 		},
 		"unevaluatedItems": map[string]any{
-			"type":     "string",
-			"const":    "unevaluated item",
-			"examples": []any{"item example"},
+			"type":  "string",
+			"const": "unevaluated item",
 		},
 		"unevaluatedProperties": map[string]any{
-			"type":     "string",
-			"const":    "unevaluated property",
-			"examples": []any{"property example"},
+			"type":  "string",
+			"const": "unevaluated property",
 		},
 		"dependencies": map[string]any{
-			"schema dependency": map[string]any{
-				"type":     "string",
-				"const":    "dependency",
-				"examples": []any{"dependency example"},
-			},
 			"required dependency": []any{"first", "second"},
 		},
 	}
@@ -629,6 +621,12 @@ func TestCleanToolSchema_TraversesRetainedSchemaValuedKeywords(t *testing.T) {
 	for _, keyword := range []string{"additionalItems", "unevaluatedItems", "unevaluatedProperties", "dependencies", "const", "examples"} {
 		require.NotContains(t, string(encoded), `"`+keyword+`"`)
 	}
+	require.Equal(t,
+		`[Constraint: additionalItems: {"const":"additional","type":"string"}, `+
+			`dependencies: {"required dependency":["first","second"]}, `+
+			`unevaluatedItems: {"const":"unevaluated item","type":"string"}, `+
+			`unevaluatedProperties: {"const":"unevaluated property","type":"string"}]`,
+		cleaned["description"])
 }
 
 func TestCleanToolSchema_IntersectsStringConstWithEnum(t *testing.T) {
@@ -688,7 +686,7 @@ func TestCleanToolSchema_DropsNonStringConstAndRetainsExistingTypeAndEnum(t *tes
 	require.Equal(t, []any{"8"}, cleaned["enum"])
 }
 
-func TestCleanToolSchema_PreservesNestedOneOfCombinator(t *testing.T) {
+func TestCleanToolSchema_MapsNestedOneOfToAnyOf(t *testing.T) {
 	schema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -707,8 +705,6 @@ func TestCleanToolSchema_PreservesNestedOneOfCombinator(t *testing.T) {
 	require.True(t, ok)
 	valueSchema, ok := properties["value"].(map[string]any)
 	require.True(t, ok)
-	// Gemini understands anyOf but not oneOf; the sanitizer folds oneOf into
-	// anyOf so the union semantics survive the Schema proto.
 	require.NotContains(t, valueSchema, "oneOf")
 	anyOf, ok := valueSchema["anyOf"].([]any)
 	require.True(t, ok)

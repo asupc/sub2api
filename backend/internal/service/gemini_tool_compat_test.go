@@ -65,6 +65,8 @@ func TestCleanToolSchemaDropsGeminiUnsupportedKeywords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 只发送 Vertex Schema 字段：非 Vertex 关键字一律转成 description 末尾的约束提示，
+	// 不再静默改写语义（上游 v0.2.27 起 allOf/prefixItems 走提示而非合并/折叠）。
 	for _, forbidden := range []string{`"propertyNames"`, `"additionalProperties"`, `"prefixItems"`, `"allOf"`, `"oneOf"`} {
 		if strings.Contains(string(encoded), forbidden) {
 			t.Fatalf("schema still contains %s: %s", forbidden, encoded)
@@ -75,13 +77,17 @@ func TestCleanToolSchemaDropsGeminiUnsupportedKeywords(t *testing.T) {
 	if _, exists := properties["lookup"]; !exists {
 		t.Fatal("lookup property dropped")
 	}
-	merged, _ := properties["merged"].(map[string]any)
-	mergedProps, _ := merged["properties"].(map[string]any)
-	if _, exists := mergedProps["a"]; !exists {
-		t.Fatalf("allOf properties not merged: %v", merged)
+	lookup, _ := properties["lookup"].(map[string]any)
+	if desc, _ := lookup["description"].(string); !strings.Contains(desc, "propertyNames") {
+		t.Fatalf("propertyNames constraint hint missing: %v", lookup)
 	}
-	if _, exists := mergedProps["b"]; !exists {
-		t.Fatalf("allOf properties not merged: %v", merged)
+	merged, _ := properties["merged"].(map[string]any)
+	if desc, _ := merged["description"].(string); !strings.Contains(desc, "allOf") {
+		t.Fatalf("allOf constraint hint missing: %v", merged)
+	}
+	tuple, _ := properties["tuple"].(map[string]any)
+	if desc, _ := tuple["description"].(string); !strings.Contains(desc, "prefixItems") {
+		t.Fatalf("prefixItems constraint hint missing: %v", tuple)
 	}
 	one, _ := properties["one"].(map[string]any)
 	if _, exists := one["anyOf"]; !exists {
