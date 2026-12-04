@@ -205,7 +205,7 @@ func wbErrorContext() *gin.Context {
 	return c
 }
 
-func TestWorkbuddyUpstreamError_PlainRateLimit(t *testing.T) {
+func TestWorkbuddyUpstreamError_PlainRateLimitScopedToModel(t *testing.T) {
 	repo := &wbRepoRecorder{}
 	svc := wbNewGatewayWithRepo(repo)
 	account := wbGatewayAccount("cn")
@@ -213,11 +213,11 @@ func TestWorkbuddyUpstreamError_PlainRateLimit(t *testing.T) {
 
 	handled, foErr := svc.handleWorkbuddyUpstreamError(context.Background(), wbErrorContext(), account, resp, []byte(`{"code":0,"msg":"请求过于频繁，将在 2099-01-01 10:00:00 重置"}`), "请求过于频繁", "glm-5.3")
 	require.True(t, handled)
-	require.NotNil(t, foErr, "账号级软限流须换号")
-	require.Len(t, repo.rateLimited, 1)
-	// 2099 重置时间超出 2h 封顶 → 截到封顶。
-	require.WithinDuration(t, time.Now().Add(workbuddyRateLimitCooldownCap), repo.rateLimited[0], time.Minute)
-	require.Empty(t, repo.modelLimits)
+	require.NotNil(t, foErr, "模型限流须换号")
+	// 通用软限流只锁当前模型，账号其他模型仍可调度。
+	require.Empty(t, repo.rateLimited)
+	require.Len(t, repo.modelLimits, 1)
+	require.Equal(t, "glm-5.3", repo.modelLimits[0].scope)
 	require.Empty(t, repo.setErrors)
 }
 
@@ -235,6 +235,99 @@ func TestWorkbuddyUpstreamError_ModelLevel6004(t *testing.T) {
 	require.Len(t, repo.modelLimits, 1)
 	require.Equal(t, "glm-5.3", repo.modelLimits[0].scope)
 	require.Empty(t, repo.rateLimited)
+}
+
+func TestWorkbuddyUpstreamError_SoftRateWithoutModelFallsBackToAccountCooldown(t *testing.T) {
+	for _, model := range []string{"", "  "} {
+		t.Run("模型="+model, func(t *testing.T) {
+			repo := &wbRepoRecorder{}
+			svc := wbNewGatewayWithRepo(repo)
+			body := []byte(`{"code":0,"msg":"请求过于频繁"}`)
+
+			handled, foErr := svc.handleWorkbuddyUpstreamError(context.Background(), wbErrorContext(), wbGatewayAccount("cn"),
+				&http.Response{StatusCode: 429, Header: http.Header{}}, body, "请求过于频繁", model)
+			require.True(t, handled)
+			require.NotNil(t, foErr)
+			// 搜索等无模型维度的路径仍按账号冷却。
+			require.Len(t, repo.rateLimited, 1)
+			require.Empty(t, repo.modelLimits)
+			require.Empty(t, repo.setErrors)
+		})
+	}
+}
+
+func TestWorkbuddyUpstreamError_ModelProviderRateLimitScopedToModel(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusOK} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			repo := &wbRepoRecorder{}
+			svc := wbNewGatewayWithRepo(repo)
+			body := []byte(`{"code":11140,"msg":"The model provider is rate-limiting requests."}`)
+
+			handled, foErr := svc.handleWorkbuddyUpstreamError(context.Background(), wbErrorContext(), wbGatewayAccount("cn"),
+				&http.Response{StatusCode: status, Header: http.Header{}}, body, "模型提供方限流", "kimi-k3.1-pro")
+			require.True(t, handled)
+			require.NotNil(t, foErr)
+			// HTTP 429 和 HTTP 200 业务错误都只冷却受限模型。
+			require.Len(t, repo.modelLimits, 1)
+			require.Equal(t, "kimi-k3.1-pro", repo.modelLimits[0].scope)
+			require.Empty(t, repo.rateLimited)
+			require.Empty(t, repo.setErrors)
+		})
+	}
+}
+
+func TestWorkbuddyUpstreamError_QueueWaitingAndGatewayThrottleNoPunishment(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		header     http.Header
+		retryAfter string
+	}{
+		{
+			name:       "排队响应缺少头时回填等待秒数",
+			body:       `{"code":6020,"msg":"queue.waiting.title","requestId":"r1","data":{"queue_position":12,"retry_after":10}}`,
+			retryAfter: "10",
+		},
+		{
+			name:       "排队等待秒数兼容字符串",
+			body:       `{"code":6020,"msg":"queue.waiting.title","data":{"retry_after":"40"}}`,
+			retryAfter: "40",
+		},
+		{
+			name:       "保留已有重试头",
+			body:       `{"code":6020,"msg":"queue.waiting.title","data":{"retry_after":10}}`,
+			header:     http.Header{"Retry-After": []string{"30"}},
+			retryAfter: "30",
+		},
+		{
+			name:       "毫秒重试头优先于响应体",
+			body:       `{"code":6020,"msg":"queue.waiting.title","data":{"retry_after":10}}`,
+			header:     http.Header{"Retry-After-Ms": []string{"5000"}},
+			retryAfter: "5",
+		},
+		{
+			name: "网关裸429",
+			body: `{"error_msg":"Too Many Requests"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &wbRepoRecorder{}
+			svc := wbNewGatewayWithRepo(repo)
+			resp := &http.Response{StatusCode: 429, Header: tc.header}
+
+			handled, foErr := svc.handleWorkbuddyUpstreamError(context.Background(), wbErrorContext(), wbGatewayAccount("cn"),
+				resp, []byte(tc.body), "上游繁忙", "kimi-k3.1-pro")
+			require.True(t, handled)
+			require.Nil(t, foErr, "渠道级繁忙不换号")
+			require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+			require.Equal(t, tc.retryAfter, resp.Header.Get("Retry-After"))
+			// 渠道问题不冷却账号或模型，也不禁用账号。
+			require.Empty(t, repo.rateLimited)
+			require.Empty(t, repo.modelLimits)
+			require.Empty(t, repo.setErrors)
+		})
+	}
 }
 
 func TestWorkbuddyUpstreamError_HardCreditDisablesAccount(t *testing.T) {
@@ -350,7 +443,7 @@ func TestWorkbuddyUpstreamError_ServerErrorsFallBackToGenericChain(t *testing.T)
 }
 
 // TestWorkbuddyUpstreamError_WafBlockSoftCooldown 回归：403 无业务信封体
-//（APISIX WAF 拦截页/空体/纯文本）此前未接管，回落通用链走 handleOpenAI403
+// （APISIX WAF 拦截页/空体/纯文本）此前未接管，回落通用链走 handleOpenAI403
 // 的计数升级路径——WAF 形态多为空体/纯文本（不享 HTML 豁免），三次即
 // SetError 永久禁号。修复后：账号软冷却（优先 Retry-After，缺失 60s 基数）、
 // 不罚号、本次换号。
@@ -391,6 +484,10 @@ func TestWorkbuddyRateLimitResetAtParsesUpstreamResetTime(t *testing.T) {
 	// Retry-After 头（秒）优先于本地兜底。
 	resetAt = workbuddyRateLimitResetAt(http.Header{"Retry-After": []string{"120"}}, "")
 	require.WithinDuration(t, time.Now().Add(2*time.Minute), resetAt, 30*time.Second)
+
+	// 上游重置时间超过两小时，仍按既有上限截断。
+	resetAt = workbuddyRateLimitResetAt(http.Header{}, "请求过于频繁，将在 2099-01-01 10:00:00 重置")
+	require.WithinDuration(t, time.Now().Add(workbuddyRateLimitCooldownCap), resetAt, time.Minute)
 
 	// 无线索 → 兜底 10min。
 	resetAt = workbuddyRateLimitResetAt(http.Header{}, "")

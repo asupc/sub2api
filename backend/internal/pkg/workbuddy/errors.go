@@ -42,9 +42,9 @@ const (
 	// 移植自 workbuddy2api-panel 7a8b7a7：11-128 与 11140 的 msg 同为 "request illegal"，
 	// 只看文案会把通道校验失败误判成账号封禁。
 	KindChannelRefused ErrorKind = "channel_refused"
-	// KindUpstreamBusy 6021「queue.full.title」渠道级容量满载（上游推理集群排队打满）→
-	// 非账号问题：不罚号、不轮转（换任何账号都撞同一堵墙），透传让客户端退避重试。
-	// 移植自 workbuddy2api-panel f14f374：按限流处置 2 秒即可把整池健康号全冷却误杀。
+	// KindUpstreamBusy 渠道级排队（6020）、满载（6021）、供应商过载（11134）或网关频控。
+	// 非账号问题：不罚号、不轮转，返回 503 让客户端退避重试。
+	// 按账号软限流处置会在轮转中逐个冷却整池健康账号，连带影响其他模型。
 	KindUpstreamBusy ErrorKind = "upstream_busy"
 	// KindModelBlocked 11102「该后端无此模型」→ (账号,模型) 负缓存避让。
 	KindModelBlocked ErrorKind = "model_blocked"
@@ -166,6 +166,24 @@ func isChannelRefused(body string) bool {
 // 移植自 workbuddy2api-panel f14f374（isQueueFullBody）。
 func isQueueFullBody(lower string) bool {
 	return strings.Contains(lower, "queue.full") || strings.Contains(lower, "queue full")
+}
+
+// isQueueWaitingBody 判定 6020 渠道级排队文案，与具体账号健康无关。
+func isQueueWaitingBody(lower string) bool {
+	return strings.Contains(lower, "queue.waiting") || strings.Contains(lower, "queue waiting")
+}
+
+// isGatewayThrottleBody 识别 APISIX 网关裸 429，避免把链路频控归为账号限流。
+// 带 code/msg 的业务信封仍走业务分类，不能仅凭 error_msg 覆盖其语义。
+func isGatewayThrottleBody(body string) bool {
+	var env struct {
+		ErrorMsg string          `json:"error_msg"`
+		Code     json.RawMessage `json:"code"`
+		Msg      json.RawMessage `json:"msg"`
+	}
+	return json.Unmarshal([]byte(body), &env) == nil &&
+		len(env.Code) == 0 && len(env.Msg) == 0 &&
+		strings.EqualFold(strings.TrimSpace(env.ErrorMsg), "Too Many Requests")
 }
 
 // contentBlockedMarkers 内容策略拦截关键词：上游按逐字精确指纹审核，system 来源的
@@ -422,8 +440,8 @@ func codeMarker(lower, code string) bool {
 //     必须先于 status==429 判定：14017 常带 429 状态码，若落到 429 兜底会误归
 //     soft_rate（账号级故障等不来自愈）。
 //  4. 429 + code 14018 —— 明确的账号积分耗尽，归 hard_credit。只认结构化业务码。
-//  5. 6021 queue.full —— 渠道级容量满载，归 upstream_busy：不罚号不轮转。判在
-//     status==429 兜底之前（比「限流」更具体的渠道级信号，同 14018 的具体优先哲学）。
+//  5. 6020 queue.waiting / 6021 queue.full / 网关裸 429 / 11134 供应商过载 ——
+//     渠道级繁忙，归 upstream_busy：不罚号不轮转，先于 status==429 兜底。
 //  6. status==429 —— 限流状态码兜底（先于 hardMarkers）：429 body 高频携带
 //     "quota exceeded"/"额度不足" 等跨计费/限流两界的措辞，hardMarkers 先判会把
 //     限流误归 hard_credit 硬冷却到次日 04:00，白扔号约 12h。状态码是比关键词
@@ -516,6 +534,14 @@ func classifyString(status int, body string) ErrorKind {
 	// 是上游 i18n key 原文，语义唯一，非 429 状态码出现同样归本类（防上游换状态码）。
 	// 移植自 workbuddy2api-panel f14f374。
 	if (status == http.StatusTooManyRequests && hasBusinessCode(body, "6021")) || isQueueFullBody(lower) {
+		return KindUpstreamBusy
+	}
+	// 6020 queue.waiting 与 6021 同属共享模型队列信号，不应逐号冷却或换号重试。
+	if (status == http.StatusTooManyRequests && hasBusinessCode(body, "6020")) || isQueueWaitingBody(lower) {
+		return KindUpstreamBusy
+	}
+	// 网关裸 429 是链路级频控，必须先于通用 429 兜底，避免轮转冷却整池账号。
+	if status == http.StatusTooManyRequests && isGatewayThrottleBody(body) {
 		return KindUpstreamBusy
 	}
 	// 11134 供应商过载（panel 4830686）：与账号健康无关，跨账号同时出现；原先落

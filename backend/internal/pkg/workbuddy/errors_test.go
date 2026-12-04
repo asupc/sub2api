@@ -45,6 +45,17 @@ func TestClassifyError(t *testing.T) {
 		{429, `{"error":{"data":{"code":"6021","msg":"queue.full.title"}}}`, KindUpstreamBusy},
 		{429, `queue full`, KindUpstreamBusy}, // 文案外卡（防上游换状态码/丢 code）
 		{503, `{"code":6021,"msg":"queue.full.title"}`, KindUpstreamBusy},
+		// 6020 排队与网关裸 429 属渠道级繁忙，不得在轮转时冷却健康账号。
+		{429, `{"code":6020,"msg":"queue.waiting.title","requestId":"r1","data":{"queue_position":12,"retry_after":10}}`, KindUpstreamBusy},
+		{429, `{"error":{"data":{"code":"6020"}}}`, KindUpstreamBusy},
+		{503, `queue.waiting.title`, KindUpstreamBusy},
+		{429, `queue waiting`, KindUpstreamBusy},
+		{429, `{"requestId":"6020","msg":"please wait"}`, KindSoftRate},
+		{429, `{"error_msg":"Too Many Requests"}`, KindUpstreamBusy},
+		{429, `{"error_msg": "too many requests"}`, KindUpstreamBusy},
+		{429, `{"error_msg":"rate limited"}`, KindSoftRate},
+		{429, `{"code":6004,"msg":"usage limit reached","error_msg":"Too Many Requests"}`, KindSoftRate},
+		{429, `{"msg":"请求过于频繁","error_msg":"Too Many Requests"}`, KindSoftRate},
 		{429, `{"code":1,"msg":"queueing, please wait"}`, KindSoftRate}, // 普通排队文案不误撞
 		// 第 4 层：429 + 14018 = 明确积分耗尽。
 		{429, `{"code":14018,"msg":"Credits exhausted"}`, KindHardCredit},
