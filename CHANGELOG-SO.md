@@ -632,3 +632,10 @@
   - 前端：本机无 pnpm，改用 `node node_modules/{vue-tsc,vitest,vite}` 等价执行——`vue-tsc --noEmit`、`vue-tsc -b` 通过；i18n 完整性检查通过；全量 `vitest run` 303 文件 / 2480 用例全部通过；`vite build` 通过，产物写入 `backend/internal/web/dist/`（已 gitignore）。
   - 版本号一致性：`describe 6679025` → `v0.2.27`；`backend/cmd/server/VERSION`=0.2.27；`backend/scripts/resolve-version.sh` 输出 0.2.27。
 - **合并影响**：支付链路与 en 语言包零变更（`git status` 复核）；高冲突面（`openai_gateway_cc_pipeline.go` 仅新增 session id 头、`openai_gateway_forward.go` 连接重置重试、`gemini_messages_compat_service.go` 工具 Schema 清洗、`CreateAccountModal.vue`、用户 `UsageView.vue`）已按上表保留二开语义（三平台出站重写、代理/OAuth/step-up 裁剪、统计页拆分）；下轮同步沿用。
+
+### 修复 WorkBuddy 模型限流导致整池账号冷却（2026-12-04）
+
+- **问题**：6020 `queue.waiting`、网关裸 429 和模型提供方限流被按账号级限流处置，轮转后会冷却整池账号，连带影响其他模型。
+- **修复**：6020 排队和 APISIX 网关裸 429 归入渠道级繁忙，不罚号、不轮转，返回 503；复用现有 `ParseRetryAfter` / `ParseBodyRetryAfter` 回填 `Retry-After`，已有标准响应头优先。软限流在存在模型名时只写 `(账号,模型)` 冷却，没有模型维度的搜索路径仍回落账号级冷却。
+- **改动文件/模块**：`pkg/workbuddy/errors.go` 及分类用例、`service/openai_gateway_workbuddy.go` 及限流作用域和重试头回归用例、`service/workbuddy_search_service.go` 的错误映射注释。
+- **合并影响**：仅涉及 WorkBuddy 二开错误语义和回归用例；保留现有 11134 供应商过载处理，不修改 `UPSTREAM-BASE` / `PORTER-BASE` / `VERSION`。

@@ -204,7 +204,7 @@ func workbuddySearchShouldRotate(kind workbuddy.ErrorKind, handled bool, failove
 
 // workbuddySearchClientError 把上游 *workbuddy.Error 映射为客户端视角的出口状态：
 //   - 限流语义 → 429（无论上游用 429 还是业务码表达）；
-//   - 6021 渠道容量满载（KindUpstreamBusy）→ 503（chat 路径同样合成 503；
+//   - 6020/6021 渠道排队或满载、供应商过载及网关频控（KindUpstreamBusy）→ 503（chat 路径同样合成 503；
 //     429 会被客户端误当自身 key 限流）；
 //   - 4xx 原文透传状态码；
 //   - 其余（5xx）→ 503，提示稍后重试。

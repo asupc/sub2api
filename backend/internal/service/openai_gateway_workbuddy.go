@@ -528,9 +528,14 @@ func (s *OpenAIGatewayService) applyWorkbuddyUpstreamErrorKind(
 
 	case kind == workbuddy.KindSoftRate:
 		resetAt := workbuddyRateLimitResetAt(resp.Header, body)
-		if resp.StatusCode == http.StatusTooManyRequests && workbuddy.IsModelRateLimit(body) {
-			// 6004 模型级限流：只冷却 (账号,模型)，账号整体健康。
-			if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, upstreamModel, resetAt, "wb model rate limit (6004)"); err != nil {
+		// 软限流只冷却当前 (账号,模型)，避免 6004、11140 等模型限流连带锁住
+		// 账号的其他模型；搜索等没有模型维度的路径才回落账号级冷却。
+		if strings.TrimSpace(upstreamModel) != "" {
+			reason := "wb soft rate limit"
+			if workbuddy.IsModelRateLimit(body) {
+				reason = "wb model rate limit (6004)"
+			}
+			if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, upstreamModel, resetAt, reason); err != nil {
 				slog.Warn("workbuddy set model rate limit failed", "account_id", account.ID, "model", upstreamModel, "error", err)
 			}
 		} else if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
@@ -588,11 +593,11 @@ func (s *OpenAIGatewayService) applyWorkbuddyUpstreamErrorKind(
 		return true, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, false, false)
 
 	case kind == workbuddy.KindUpstreamBusy:
-		// 6021 queue.full 渠道级容量满载（上游推理集群排队打满）：非账号问题，换任何
-		// 账号都撞同一堵墙。不罚号、不轮转（fail-fast），合成 503 + upstream_busy 让
-		// 客户端 SDK 按退避自然重试（429 会被客户端误当作自身 key 被限流），body 保留
-		// 上游原文（含 requestId）。移植自 workbuddy2api-panel f14f374：按限流处置
-		// 会逐号软冷却，2 秒内即可把整池健康号全部误杀。
+		// 6020 排队、6021 满载、11134 供应商过载和网关频控都与账号健康无关。
+		// 不罚号、不轮转，合成 503 让客户端退避，body 保留上游原文及 requestId。
+		if resp.Header == nil {
+			resp.Header = http.Header{}
+		}
 		slog.Warn("workbuddy upstream busy (queue/provider overload, no punishment, no rotate)", "account_id", account.ID, "message", upstreamMsg)
 		appendFailover("upstream_busy")
 		resp.StatusCode = http.StatusServiceUnavailable
