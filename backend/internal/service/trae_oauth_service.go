@@ -257,6 +257,10 @@ func (s *TraeOAuthService) RefreshAccountToken(ctx context.Context, account *Acc
 	// 逐级回退，末位为旧协议兜底体；refresh_token 未轮换时结果里保留旧值。
 	result, err := traeRefreshAccessToken(ctx, client, creds.VariantOf(), creds, trae.ClientOptions{})
 	if err != nil {
+		var revoked *trae.RefreshTokenRevokedError
+		if errors.As(err, &revoked) {
+			return nil, infraerrors.New(http.StatusUnauthorized, "TRAE_OAUTH_REFRESH_REVOKED", "Trae refresh token revoked; reauthorization required").WithCause(err)
+		}
 		return nil, infraerrors.Newf(http.StatusBadGateway, "TRAE_OAUTH_REFRESH_FAILED", "%v", err)
 	}
 

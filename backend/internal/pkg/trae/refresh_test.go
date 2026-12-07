@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -350,7 +351,7 @@ func TestRefreshAccessTokenFallsBackToLegacy(t *testing.T) {
 }
 
 // TestRefreshAccessTokenWithoutPrivateKey 无设备私钥：每线只发「无 proof」形态
-//（本线 + 另一条线，共两步）；本线成功即止。
+// （本线 + 另一条线，共两步）；本线成功即止。
 func TestRefreshAccessTokenWithoutPrivateKey(t *testing.T) {
 	server, captures := serveRefresh(t, func(capture refreshCapture, _ int) (int, string) {
 		return 200, `{"Result":{"AccessToken":"only-legacy","RefreshToken":"rotated"}}`
@@ -431,6 +432,31 @@ func TestRefreshAccessTokenServerRejectedImmediate(t *testing.T) {
 	}
 	if len(*captures) != 1 {
 		t.Errorf("明确拒绝应立即终止, got %d 次请求", len(*captures))
+	}
+}
+
+func TestRefreshAccessTokenRevocationStopsVariants(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		revoked    bool
+		attempts   int
+	}{
+		{"provider code", `{"ResponseMetadata":{"Error":{"Code":"20101"}}}`, true, 1},
+		{"standard code only", `{"ResponseMetadata":{"Error":{"StandardCode":"040012"}}}`, true, 1},
+		{"device error", `{"ResponseMetadata":{"Error":{"Code":"20405","Message":"refresh token is invalid (20101)"}}}`, false, 6},
+		{"proxy page", `401 refresh token is invalid (040012)`, false, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, captures := serveRefresh(t, func(refreshCapture, int) (int, string) {
+				return http.StatusUnauthorized, tc.body
+			})
+			creds, _ := deviceCreds(t, VariantSoloCN, "rt-old")
+			_, err := RefreshAccessToken(context.Background(), redirectClient(t, server), VariantSoloCN, creds, ClientOptions{})
+			var revoked *RefreshTokenRevokedError
+			if err == nil || errors.As(err, &revoked) != tc.revoked || len(*captures) != tc.attempts {
+				t.Fatalf("err=%v attempts=%d; want revoked=%t attempts=%d", err, len(*captures), tc.revoked, tc.attempts)
+			}
+		})
 	}
 }
 

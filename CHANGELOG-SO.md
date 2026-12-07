@@ -639,3 +639,21 @@
 - **修复**：6020 排队和 APISIX 网关裸 429 归入渠道级繁忙，不罚号、不轮转，返回 503；复用现有 `ParseRetryAfter` / `ParseBodyRetryAfter` 回填 `Retry-After`，已有标准响应头优先。软限流在存在模型名时只写 `(账号,模型)` 冷却，没有模型维度的搜索路径仍回落账号级冷却。
 - **改动文件/模块**：`pkg/workbuddy/errors.go` 及分类用例、`service/openai_gateway_workbuddy.go` 及限流作用域和重试头回归用例、`service/workbuddy_search_service.go` 的错误映射注释。
 - **合并影响**：仅涉及 WorkBuddy 二开错误语义和回归用例；保留现有 11134 供应商过载处理，不修改 `UPSTREAM-BASE` / `PORTER-BASE` / `VERSION`。
+
+### 平台移植源同步：工具回放、流终态与凭据刷新（2026-12-04）
+
+- **评估区间**：WorkBuddy `d221c721..9585d08`（65 个提交，登记基准 `a19c78f` 后 336 个；另补查旧区间的断流缺口）；Qoder `285d98be..f915fc9`（31 个，登记基准 `f0b41e4` 后 49 个）；Trae `ae9d92f3..b9e4fbb`（78 个）。三个移植源均 `pull --ff-only` 成功。
+- **WorkBuddy 工具回放（`e64f7d3`）**：`pkg/workbuddy/tool_pairing.go` 合并无独立轮次标记的相邻工具批次（保留正文、结构化片段和思考）；不让无关结果挡住同批后续结果，按实际调用批次保留首个结果，避免跨轮复用 ID 时丢结果或错配。**错误摘要（`fba9e14`）**：`pkg/workbuddy/client.go` 按 UTF‑8 边界截断，保留原字节预算和省略号。
+- **Qoder 签到金额（`2b0981c`）**：`pkg/qoder/accounts.go` 只在回执未报告金额时回填活动面额；显式零、负值或无法解析的值不报正数。上游确认领取但没有新增积分时给出对应提示，保留失败码和幂等语义。
+- **流式与协议**：WorkBuddy `84a48d9` / `084176e`：无结束信号的 EOF 不再由 Messages／Responses 回退或非流式聚合报成功，保留 raw Chat 的既有截断策略。Qoder `f915fc9` / `d91956c`：零有效帧不补成功终态；明确的结构化模型解析拒绝停止重试，不写账号冷却。Trae `335594c` / `6cb1b31`：`4027` 归为请求错误，不罚号；三个协议按实际提交状态返回 HTTP 错误或单个原生 SSE 失败事件。
+- **凭据刷新**：Trae 源 `913a20b` / `1b38ef2`、WorkBuddy `0f6fd26`：WorkBuddy 后台、手动、保活与网关强刷共用账号锁，锁内重读并按实际尝试的凭据快照条件写回；暂时故障不持久停用账号。Trae `cda0eff`：明确撤销码 `20101` / `040012` 停止续期，只有匹配当前凭据时才置为需重新授权。**多副本部署不得混跑新旧刷新 worker**：旧版手动路径没有共锁，旧 Redis 释放也不校验所有者。本次未部署。通用管理端刷新入口不再把三平台账号交给默认的 Anthropic OAuth 刷新，保留原有平台专属入口与权限。
+- **未移植**：沿用既有 WorkBuddy 自动续写、Qoder 托管工具与外部搜索的暂缓记录；不整体移植独立面板、限流/跨模型降级、桌面端或发布链，不重做本地 WorkBuddy 限流修复。
+- **合并影响**：共享 CC 漏斗及协议 handler、`oauth_refresh_api.go`／`token_refresh_service.go`、`account_repo.go` 与 Wire 接线需在后续上游合并时保留本条语义；平台 `pkg/` 与平台专属服务主要为二开面。无迁移、无前端改动；`UPSTREAM-BASE` 和 `VERSION` 不变。
+- **验证**：使用可用的本机 Go 1.27.4，改动文件 `gofmt`、`git diff --check`、`go build ./...`、`go vet ./...` 均通过；WorkBuddy、Trae 包级单测及 Qoder／网关／管理端／刷新并发／仓储条件写回定向用例通过。全量 `go test -tags=unit ./...` 仍为 HEAD 上复现的 11 项存量失败（包括 Qoder 旧截断回声用例 panic），失败集合完全一致；Qoder 本次用例已另跑。未执行 `-race`（本机无可用的 C 编译器），未连接真实账号。
+- **PORTER-BASE**：Trae 推进至 `b9e4fbb59dd8ddbed49c40e41dd59e6323c62125`；WorkBuddy `a19c78f`、Qoder `f0b41e4` 因原待续项未结保持不变。
+
+### 修复 Docker 构建未将 npm 镜像用于 Corepack（2026-12-04）
+
+- **修复**（根 `Dockerfile`）：将现有构建参数 `NPM_CONFIG_REGISTRY` 同时用于 Corepack 下载 pnpm；未指定时仍用 npm 官方 registry。固定已验证与 lockfile 兼容的 `pnpm@9.15.9`，不再查询 `pnpm@9` 的最新匹配版本。NAS 脚本沿用现有 `NPM_REGISTRY` 入口。
+- **合并影响**：涉及共享根 `Dockerfile`，后续同步保留镜像传递与 pnpm 9 兼容性；不修改 lockfile、`UPSTREAM-BASE` 或 `VERSION`。
+- **验证**：本机通过 `docker build --build-arg NPM_CONFIG_REGISTRY=https://registry.npmmirror.com .` 完整构建并导出镜像，未部署 NAS。

@@ -1052,6 +1052,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					reqLog.Warn("openai.upstream_failover_switching", failoverSwitchFields...)
 					continue
 				}
+				if selected := h.writeCCPlatformFailure(c, err, false); selected != nil {
+					if !selected.RequestScoped {
+						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), false, nil, err)
+					}
+					submitResponsesUsage(result)
+					return
+				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), false, nil, err)
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
 				wroteFallback := false
@@ -1631,6 +1638,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					)
 					// 断开排水期间上游已计量的 usage 必须入账（此前直接 return 丢弃，
 					// payg 上游照常计费而平台漏记）。
+					submitMessagesUsage(result)
+					return
+				}
+				if selected := h.writeCCPlatformFailure(c, err, true); selected != nil {
+					if !selected.RequestScoped {
+						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
+					}
 					submitMessagesUsage(result)
 					return
 				}
@@ -4019,6 +4033,48 @@ func (h *OpenAIGatewayHandler) handleStreamingAwareErrorWithCode(
 	c.JSON(status, gin.H{"error": gin.H{
 		"type": errType, "code": code, "message": message,
 	}})
+}
+
+// writeCCPlatformFailure switches protocols based on actual HTTP commitment,
+// including a heartbeat-only response. The converters never write these failures.
+func (h *OpenAIGatewayHandler) writeCCPlatformFailure(c *gin.Context, err error, anthropic bool) *service.CCPlatformError {
+	var selected *service.CCPlatformError
+	if !errors.As(err, &selected) {
+		return nil
+	}
+	if c == nil || c.Writer == nil || failoverClientGone(c) || service.IsResponseCommitted(c) {
+		return selected
+	}
+	service.StopOpenAICompactSSEKeepaliveCommitted(c)
+	committed := c.Writer.Written()
+	if selected.RequestScoped {
+		service.MarkOpsRequestScopedError(c, selected.Type)
+	}
+	errType := selected.Type
+	if anthropic && !selected.RequestScoped {
+		errType = "api_error"
+	}
+	if committed {
+		service.MarkOpsStreamErrorValue(c, service.OpsStreamError{
+			ErrType: errType, Code: selected.Code, Message: selected.Message,
+			IntendedStatus: selected.Status, RequestScoped: selected.RequestScoped, CountTowardsSLA: !selected.RequestScoped,
+		})
+	}
+	if anthropic {
+		h.anthropicStreamingAwareError(c, selected.Status, errType, selected.Message, committed)
+	} else if committed && !inboundIsResponses(c) {
+		// Chat Completions uses a data-only SSE error chunk.
+		payload, _ := json.Marshal(gin.H{"error": gin.H{"type": errType, "code": selected.Code, "message": selected.Message}})
+		if _, writeErr := fmt.Fprintf(c.Writer, "data: %s\n\n", payload); writeErr != nil {
+			_ = c.Error(writeErr)
+		} else {
+			c.Writer.Flush()
+		}
+	} else {
+		h.handleStreamingAwareErrorWithCode(c, selected.Status, errType, selected.Code, selected.Message, committed, !selected.RequestScoped)
+	}
+	service.MarkResponseCommitted(c)
+	return selected
 }
 
 func (h *OpenAIGatewayHandler) ensureOpenAIStreamReadErrorResponse(c *gin.Context, err error, streamStarted bool) bool {

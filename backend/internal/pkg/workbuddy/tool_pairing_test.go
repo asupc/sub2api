@@ -260,6 +260,76 @@ func TestReorderEarlyToolResults(t *testing.T) {
 	}
 }
 
+func TestRepairToolPairingKeepsFirstResultPerBatch(t *testing.T) {
+	in := wbMsgs(t, `[
+		{"role":"assistant","content":"先","reasoning_content":"r1","tool_calls":[{"id":"call_0"}]},
+		{"role":"assistant","content":"后","reasoning_content":"r2","tool_calls":[{"id":"call_1"}]},
+		{"role":"tool","tool_call_id":"call_0","content":"first"},
+		{"role":"tool","tool_call_id":"orphan","content":"orphan"},
+		{"role":"developer","content":"interleaved"},
+		{"role":"tool","tool_call_id":"call_1","content":"second"},
+		{"role":"tool","tool_call_id":"call_0","content":"duplicate"},
+		{"role":"user","content":"next"},
+		{"role":"assistant","tool_calls":[{"id":"call_0"}]},
+		{"role":"tool","tool_call_id":"call_0","content":"next result"}
+	]`)
+	out, changed := RepairToolPairing(in)
+	if !changed {
+		t.Fatal("split batch and duplicate result must be repaired")
+	}
+	wbAssertSummary(t, wbSummarize(out), []string{"assistant(call_0,call_1)", "tool(call_0)", "tool(call_1)", "developer(-)", "user(-)", "assistant(call_0)", "tool(call_0)"})
+	msg := out[0].(map[string]any)
+	if msg["content"] != "先后" || msg["reasoning_content"] != "r1\nr2" {
+		t.Fatalf("merged message lost content: %#v", msg)
+	}
+	if out[1].(map[string]any)["content"] != "first" || out[6].(map[string]any)["content"] != "next result" {
+		t.Fatalf("duplicate displaced a legitimate result: %#v", out)
+	}
+	if _, again := RepairToolPairing(out); again {
+		t.Fatal("repair must be idempotent")
+	}
+}
+
+func TestMergeAdjacentToolCallsPreservesStructuredContent(t *testing.T) {
+	in := wbMsgs(t, `[
+		{"role":"assistant","content":[{"type":"text","text":"keep"}],"tool_calls":[{"id":"c1"}]},
+		{"role":"assistant","content":"append","tool_calls":[{"id":"c2"}]},
+		{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"https://example.test/image"}}],"tool_calls":[{"id":"c3"}]}
+	]`)
+	out, changed := MergeAdjacentToolCalls(in)
+	if !changed || len(out) != 1 {
+		t.Fatalf("split batch was not merged: %#v", out)
+	}
+	parts, _ := out[0].(map[string]any)["content"].([]any)
+	if len(parts) != 3 || parts[0].(map[string]any)["text"] != "keep" ||
+		parts[1].(map[string]any)["text"] != "append" || parts[2].(map[string]any)["type"] != "image_url" {
+		t.Fatalf("structured content changed: %#v", parts)
+	}
+
+	final := wbMsgs(t, `[
+		{"role":"assistant","phase":"final_answer","content":"done","tool_calls":[{"id":"c1"}]},
+		{"role":"assistant","tool_calls":[{"id":"c2"}]}
+	]`)
+	if _, changed := MergeAdjacentToolCalls(final); changed {
+		t.Fatal("explicit final answer must remain a boundary")
+	}
+}
+
+func TestRepairToolPairingKeepsEarlyResultOverLaterDuplicate(t *testing.T) {
+	in := wbMsgs(t, `[
+		{"role":"tool","tool_call_id":"call_0","content":"first"},
+		{"role":"assistant","tool_calls":[{"id":"call_0"}]},
+		{"role":"tool","tool_call_id":"call_0","content":"duplicate"},
+		{"role":"assistant","tool_calls":[{"id":"call_0"}]},
+		{"role":"tool","tool_call_id":"call_0","content":"next result"}
+	]`)
+	out, _ := RepairToolPairing(in)
+	wbAssertSummary(t, wbSummarize(out), []string{"assistant(call_0)", "tool(call_0)", "assistant(call_0)", "tool(call_0)"})
+	if out[1].(map[string]any)["content"] != "first" || out[3].(map[string]any)["content"] != "next result" {
+		t.Fatalf("duplicate displaced a legitimate result: %#v", out)
+	}
+}
+
 // TestRepairToolPairingReordersBeforeRepack 管线顺序：倒置必须在 repack 前修好。
 func TestRepairToolPairingReordersBeforeRepack(t *testing.T) {
 	messages := wbMsgs(t, `[

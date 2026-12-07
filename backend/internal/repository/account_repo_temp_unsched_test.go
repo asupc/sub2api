@@ -336,6 +336,46 @@ func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_OutboxFailure
 	require.Contains(t, normalizeSQLWhitespace(exec.execQueries[0]), "INSERT INTO scheduler_outbox")
 }
 
+func TestAccountRepository_WorkbuddyRotationClearsStrikesWithConditionalOutbox(t *testing.T) {
+	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+	proxyID := int64(23)
+	applied, err := repo.UpdateWorkbuddyOAuthCredentialsIfUnchanged(context.Background(), 42,
+		map[string]any{"refresh_token": "used", "model_mapping": map[string]any{"a": "b"}}, &proxyID,
+		map[string]any{"refresh_token": "replacement"})
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Len(t, exec.execQueries, 1)
+	query := normalizeSQLWhitespace(exec.execQueries[0])
+	require.Contains(t, query, "jsonb_set(a.extra, '{wb_session_strikes}', '0'::jsonb)")
+	require.Contains(t, query, "a.deleted_at IS NULL")
+	require.Contains(t, query, "a.credentials = $5::jsonb")
+	require.Contains(t, query, "a.proxy_id IS NOT DISTINCT FROM $6")
+	require.Contains(t, query, "INSERT INTO scheduler_outbox")
+	require.Equal(t, service.PlatformWorkbuddy, exec.execArgs[0][2])
+	require.JSONEq(t, `{"model_mapping":{"a":"b"},"refresh_token":"used"}`, exec.execArgs[0][4].(string))
+	require.Equal(t, &proxyID, exec.execArgs[0][5])
+}
+
+func TestAccountRepository_TraeRevocationIsConditionalAndAtomic(t *testing.T) {
+	exec := &recordingSQLExecutor{result: rowsAffectedResult(0)}
+	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+	applied, err := repo.SetTraeOAuthRefreshErrorIfCredentialsUnchanged(context.Background(), 42, map[string]any{"refresh_token": "used"}, nil, "revoked")
+	require.NoError(t, err)
+	require.False(t, applied)
+	require.Len(t, exec.execQueries, 1)
+	query := normalizeSQLWhitespace(exec.execQueries[0])
+	require.Contains(t, query, "schedulable = FALSE")
+	require.Contains(t, query, "a.deleted_at IS NULL")
+	require.Contains(t, query, "a.status = $6")
+	require.Contains(t, query, "a.credentials = $7::jsonb")
+	require.Contains(t, query, "a.proxy_id IS NOT DISTINCT FROM $8")
+	require.Contains(t, query, "INSERT INTO scheduler_outbox")
+	require.Equal(t, service.PlatformTrae, exec.execArgs[0][3])
+	require.Equal(t, service.AccountTypeOAuth, exec.execArgs[0][4])
+	require.Equal(t, service.StatusActive, exec.execArgs[0][5])
+}
+
 func TestAccountRepository_ListOAuthRefreshCandidatePage_SQLFilter(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	require.NoError(t, err)

@@ -25,8 +25,11 @@ ARG NPM_CONFIG_REGISTRY
 
 WORKDIR /app/frontend
 
-# Install pnpm (pinned to v9 to match CI and keep builds reproducible)
-RUN corepack enable && corepack prepare pnpm@9 --activate
+# Pin pnpm to the version used to validate the lockfile. Corepack uses a
+# separate registry setting from pnpm's dependency installer.
+RUN corepack enable && \
+    COREPACK_NPM_REGISTRY="${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}" \
+    corepack prepare pnpm@9.15.9 --activate
 
 # Install dependencies first (better caching)
 COPY frontend/package.json frontend/pnpm-lock.yaml ./

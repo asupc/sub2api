@@ -173,7 +173,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	antigravityTokenProvider := service.ProvideAntigravityTokenProvider(accountRepository, geminiTokenCache, antigravityOAuthService, oAuthRefreshAPI, tempUnschedCache)
 	traeOAuthService := service.ProvideTraeOAuthService(accountRepository, proxyRepository)
 	traeOpsService := service.ProvideTraeOpsService(accountRepository, traeOAuthService, settingRepository)
-	workbuddyOAuthService := service.ProvideWorkbuddyOAuthService(accountRepository, proxyRepository)
+	workbuddyOAuthService := service.ProvideWorkbuddyOAuthService(accountRepository, proxyRepository, oAuthRefreshAPI)
 	service.ProvideWorkbuddyOpsService(accountRepository, workbuddyOAuthService, settingRepository)
 	qoderOAuthService := service.ProvideQoderOAuthService(accountRepository, proxyRepository)
 	service.ProvideQoderOpsService(accountRepository, qoderOAuthService, settingRepository)
@@ -242,11 +242,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	openAIOAuthHandler := admin.NewOpenAIOAuthHandler(openAIOAuthService, adminService, openAIQuotaService, rateLimitService)
 	geminiOAuthHandler := admin.NewGeminiOAuthHandler(geminiOAuthService)
 	antigravityOAuthHandler := admin.NewAntigravityOAuthHandler(antigravityOAuthService)
-	tokenRefreshService := service.ProvideTokenRefreshService(accountRepository, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, traeOAuthService, grokOAuthService, compositeTokenCacheInvalidator, schedulerCache, configConfig, tempUnschedCache, privacyClientFactory, proxyRepository, oAuthRefreshAPI, openAIGatewayService)
-	// workbuddy：注册后台 token 保活（独立 setter，见 SetWorkbuddyOAuthService 注释）。
-	tokenRefreshService.SetWorkbuddyOAuthService(workbuddyOAuthService)
-	// qoder：注册后台 token 保活（独立 setter，见 SetQoderOAuthService 注释）。
-	tokenRefreshService.SetQoderOAuthService(qoderOAuthService)
+	tokenRefreshService := service.ProvideTokenRefreshService(accountRepository, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, traeOAuthService, grokOAuthService, compositeTokenCacheInvalidator, schedulerCache, configConfig, tempUnschedCache, privacyClientFactory, proxyRepository, oAuthRefreshAPI, openAIGatewayService, workbuddyOAuthService, qoderOAuthService)
 	grokOAuthHandler := admin.NewGrokOAuthHandler(grokOAuthService, adminService, grokQuotaService, tokenRefreshService)
 	cnProviderQuotaService := service.ProvideCNProviderQuotaService(accountRepository, proxyRepository, httpUpstream, configConfig)
 	cnProviderBalanceService := service.ProvideCNProviderBalanceService(accountRepository, proxyRepository, httpUpstream, configConfig)

@@ -365,6 +365,10 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	var wbRefreshAttempt *Account
+	if account.Platform == PlatformWorkbuddy {
+		wbRefreshAttempt = workbuddyRefreshAttemptSnapshot(account, upstreamReq.Header.Get("Authorization"), proxyURL)
+	}
 	var resp *http.Response
 	if account.Platform == PlatformQoder {
 		// qoder：主选网关主机传输失败/瞬时故障时换候选主机重试一次
@@ -375,6 +379,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	}
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+	}
+	if account.Platform == PlatformWorkbuddy && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		bindWorkbuddyRefreshAttempt(resp, upstreamReq, wbRefreshAttempt)
 	}
 	// 上游字节 idle 超时：读循环没有读超时，上游静默卡死会把请求挂到客户端断开
 	// （workbuddy2api-panel ab1ded7）。包在最内层，平台响应转换（trae/qoder/workbuddy）
@@ -387,19 +394,19 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	if account.Platform == PlatformTrae {
 		if traeErr := s.wrapTraeChatResponse(ctx, c, account, resp, stream, gjson.GetBytes(body, "model").String()); traeErr != nil {
 			_ = resp.Body.Close()
-			return nil, traeErr
+			return nil, markCCPlatformError(c, traeErr)
 		}
 	}
 	// qoder：上游响应恒为私有 SSE 信封，同样在交回调用方前转换为下游期望的
 	// 形态（流式→OpenAI SSE 管道；非流式→本地聚合的 chat.completion JSON）。
 	if account.Platform == PlatformQoder {
-		if qdErr := s.wrapQoderChatResponse(ctx, account, resp, stream, qoderOrigBody); qdErr != nil {
+		if qdErr := s.wrapQoderChatResponse(ctx, account, resp, stream, qoderOrigBody, qoderHeartbeatInterval, func() {
+			// 只有成功完成的真实对话才登记缓存保温（hub 22bd512）。
+			s.observeQoderKeepalive(account, body, qoderOrigBody)
+		}); qdErr != nil {
 			_ = resp.Body.Close()
-			return nil, qdErr
+			return nil, markCCPlatformError(c, qdErr)
 		}
-		// 缓存保温（hub 22bd512，QD_CACHE_KEEPALIVE 默认关闭）：登记这条刚成功
-		// 的真实对话，闲置到期后用同 payload 续期上游前缀缓存。关闭时零开销。
-		s.observeQoderKeepalive(account, body, qoderOrigBody)
 	}
 	// workbuddy：上游恒以 SSE 回流（拒绝非流式）。流式本就是标准 OpenAI SSE 直接
 	// 透传；调用方期望非流式（stream=false）时在交回前本地聚合为 chat.completion
@@ -411,7 +418,13 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		}
 		if wbErr := s.wrapWorkbuddyChatResponse(resp, stream, gjson.GetBytes(body, "model").String()); wbErr != nil {
 			_ = resp.Body.Close()
-			return nil, wbErr
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(wbErr, ErrOpenAIUpstreamStreamTruncated) {
+				return nil, ccWorkbuddyTruncation(c, account, resp.Header.Get("x-request-id"), wbErr, false)
+			}
+			return nil, markCCPlatformError(c, wbErr)
 		}
 	}
 	return resp, nil
@@ -424,8 +437,8 @@ type ccStreamScanState struct {
 	Usage OpenAIUsage
 	// FirstTokenMs 为首个实际输出 chunk（排除 usage-only chunk）的到达时延。
 	FirstTokenMs *int
-	// SawDone 表示上游发出了 [DONE] 哨兵。
-	SawDone bool
+	// Terminal tracks the same terminal signals as raw Chat Completions.
+	Terminal openAIRawStreamTerminalState
 	// Err 为 scanner 读错误（客户端 context 取消不属于此类，会原样带出）。
 	// 非 nil 时调用方必须跳过 finalize 并返回 usage-incomplete 错误，避免
 	// 把上游截断伪装成正常收尾。
@@ -442,6 +455,8 @@ func (s *OpenAIGatewayService) scanCCStream(
 	logPrefix string,
 	requestID string,
 	startTime time.Time,
+	workbuddyStream bool,
+	writeHeartbeat func(line string),
 	emit func(*apicompat.ChatCompletionsChunk),
 ) ccStreamScanState {
 	var st ccStreamScanState
@@ -449,6 +464,10 @@ func (s *OpenAIGatewayService) scanCCStream(
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 	for scanner.Scan() {
 		line := scanner.Text()
+		if writeHeartbeat != nil && line == ": ping" {
+			writeHeartbeat(line)
+			continue
+		}
 		payload, ok := extractOpenAISSEDataLine(line)
 		if !ok {
 			continue
@@ -458,7 +477,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			continue
 		}
 		if payload == "[DONE]" {
-			st.SawDone = true
+			st.Terminal.ObserveDataLine(payload)
 			break
 		}
 		// 观察上游 CC chunk 回显的 model / service_tier（计费以回显为准）。
@@ -483,6 +502,12 @@ func (s *OpenAIGatewayService) scanCCStream(
 			if u := extractCCStreamUsage(part); u != nil {
 				st.Usage = *u
 			}
+			if workbuddyStream {
+				if explicitErr := workbuddyCCStreamError(part); explicitErr != nil {
+					st.Err = explicitErr
+					return st
+				}
+			}
 			var chunk apicompat.ChatCompletionsChunk
 			if err := json.Unmarshal([]byte(part), &chunk); err != nil {
 				logger.L().Warn(logPrefix+": failed to parse chat stream chunk",
@@ -490,6 +515,14 @@ func (s *OpenAIGatewayService) scanCCStream(
 					zap.String("request_id", requestID),
 				)
 				continue
+			}
+			if workbuddyStream {
+				previousUsage := st.Terminal.sawUsage
+				st.Terminal.ObserveDataLine(part)
+				if len(gjson.Get(part, "usage").Map()) == 0 {
+					// An empty placeholder is not a terminal usage frame.
+					st.Terminal.sawUsage = previousUsage
+				}
 			}
 			if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(part) && chatChunkStartsResponsesOutput(&chunk) {
 				ms := int(time.Since(startTime).Milliseconds())
@@ -509,6 +542,68 @@ func (s *OpenAIGatewayService) scanCCStream(
 		st.Err = err
 	}
 	return st
+}
+
+func workbuddyCCStreamError(payload string) *CCPlatformError {
+	if !gjson.Valid(payload) {
+		return nil
+	}
+	obj := gjson.Parse(payload)
+	// The upstream uses either the standard error object or a standalone
+	// numeric business code, never the text of a legitimate choices chunk.
+	if !obj.Get("error").IsObject() && (obj.Get("choices").Exists() || obj.Get("code").Type != gjson.Number || obj.Get("code").Int() <= 0) {
+		return nil
+	}
+	return &CCPlatformError{Status: http.StatusBadGateway, Type: "upstream_error", Code: "upstream_stream_error",
+		Message: "The upstream reported an error before completing the response."}
+}
+
+func ccWorkbuddyTruncation(c *gin.Context, account *Account, requestID string, cause error, wroteAttemptOutput bool) error {
+	if !wroteAttemptOutput {
+		return newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, cause)
+	}
+	recordOpenAIRawStreamTruncation(c, account, requestID, cause, "http_error")
+	code, message := classifyOpenAIUpstreamStreamReadError(cause)
+	return &CCPlatformError{Status: http.StatusBadGateway, Type: "upstream_error", Code: code, Message: message}
+}
+
+// Only the selected platform failures use the shared handler-side terminal writer.
+func ccFallbackStreamError(c *gin.Context, account *Account, requestID string, scan ccStreamScanState, writerSizeBefore int, disconnected bool) error {
+	if scan.Err != nil {
+		return markCCPlatformError(c, scan.Err)
+	}
+	if account == nil || account.Platform != PlatformWorkbuddy || scan.Terminal.Terminated() || disconnected {
+		return nil
+	}
+	if c.Request.Context().Err() != nil {
+		return c.Request.Context().Err()
+	}
+	return ccWorkbuddyTruncation(c, account, requestID, ErrOpenAIUpstreamStreamTruncated, OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBefore)
+}
+
+func ccFallbackHasSemanticOutput(chunk *apicompat.ChatCompletionsChunk) bool {
+	for _, choice := range chunk.Choices {
+		delta := choice.Delta
+		if delta.Content != nil && *delta.Content != "" || delta.ReasoningContent != nil && *delta.ReasoningContent != "" || len(delta.ToolCalls) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func ccFailureUsage(err error, fallback OpenAIUsage) OpenAIUsage {
+	var selected *CCPlatformError
+	if errors.As(err, &selected) && selected.usage != nil {
+		return *selected.usage
+	}
+	return fallback
+}
+
+func ccQoderHeartbeatWriter(account *Account, writeLine func(string)) func(string) {
+	if account != nil && account.Platform == PlatformQoder {
+		return writeLine
+	}
+	return nil
 }
 
 // logCCStreamMissingDoneSentinel 记录"上游未发 [DONE] 哨兵即结束"的 debug 日志。

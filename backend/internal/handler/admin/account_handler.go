@@ -1420,6 +1420,12 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 		return nil, "", infraerrors.BadRequest("SPARK_SHADOW_NO_REFRESH",
 			"cannot refresh spark shadow account; its credentials are managed by the parent account")
 	}
+	// These platforms have their own refresh paths. Never send their credentials
+	// to the default Anthropic OAuth service from the generic admin endpoint.
+	switch account.Platform {
+	case service.PlatformWorkbuddy, service.PlatformQoder, service.PlatformTrae:
+		return nil, "", infraerrors.BadRequest("PLATFORM_REFRESH_UNSUPPORTED", "use the platform-specific account maintenance flow to refresh credentials")
+	}
 
 	var newCredentials map[string]any
 

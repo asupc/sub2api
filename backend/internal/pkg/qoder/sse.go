@@ -2,6 +2,7 @@ package qoder
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -207,6 +208,15 @@ type innerSSE struct {
 	reader *bufio.Reader
 	usage  *UsageHolder
 	closed bool
+	chunks int
+}
+
+func (it *innerSSE) finish() ([]byte, error) {
+	it.closed = true
+	if it.chunks == 0 {
+		return nil, ErrEmptyUpstreamStream
+	}
+	return nil, io.EOF
 }
 
 // NewInnerSSE 解包上游信封流，产出标准 "data: {...}\n\n" 帧。
@@ -221,73 +231,98 @@ func (it *innerSSE) Next() ([]byte, error) {
 			return nil, io.EOF
 		}
 		lineBytes, err := it.reader.ReadString('\n')
-		if err == io.EOF && lineBytes == "" {
-			return nil, io.EOF
-		}
 		if err != nil && err != io.EOF {
 			return nil, err
 		}
+		if err == io.EOF && lineBytes == "" {
+			return it.finish()
+		}
 		data := StripDataPrefix(lineBytes)
-		if data == "" {
-			if err == io.EOF {
-				return nil, io.EOF
-			}
+		if data == "[DONE]" {
+			return it.finish()
+		}
+		if !json.Valid([]byte(data)) {
 			continue
 		}
 		dec := json.NewDecoder(strings.NewReader(data))
 		dec.UseNumber()
 		var outer map[string]any
-		if derr := dec.Decode(&outer); derr != nil {
-			if err == io.EOF {
-				return nil, io.EOF
-			}
+		if dec.Decode(&outer) != nil {
 			continue
 		}
+		body, _ := outer["body"].(string)
 		if !envelopeStatusOK(outer["statusCodeValue"]) {
-			detail := fmt.Sprintf("%v", outer)
-			if body, ok := outer["body"].(string); ok {
-				detail = body
+			statusErr := &UpstreamStatusError{Status: outer["statusCodeValue"]}
+			// Classify the intact structured error before clipping legacy error details.
+			if rejected := DetectModelRejection(statusErr.IntStatus(), []byte(body)); rejected != nil {
+				return nil, rejected
 			}
-			return nil, &UpstreamStatusError{Status: outer["statusCodeValue"], Detail: clip(detail, 400)}
-		}
-		body, ok := outer["body"].(string)
-		if !ok {
-			if err == io.EOF {
-				return nil, io.EOF
+			if rejected := detectModelRejection(statusErr.IntStatus(), outer); rejected != nil {
+				return nil, rejected
 			}
-			continue
+			if body == "" {
+				body = fmt.Sprintf("%v", outer)
+			}
+			statusErr.Detail = clip(body, 400)
+			return nil, statusErr
 		}
-		if body == "[DONE]" {
-			it.closed = true
-			return nil, io.EOF
+		if rejected := detectModelRejection(200, outer); rejected != nil {
+			return nil, rejected
+		}
+		if detail, ok := outer["error"].(map[string]any); ok && len(detail) > 0 {
+			return nil, &UpstreamStatusError{Status: 502, Detail: clip(data, 400)}
+		}
+		if strings.TrimSpace(body) == "[DONE]" {
+			return it.finish()
 		}
 		var inner map[string]any
-		if ierr := json.Unmarshal([]byte(body), &inner); ierr != nil {
-			if err == io.EOF {
-				return nil, io.EOF
-			}
+		if json.Unmarshal([]byte(body), &inner) != nil {
 			continue
 		}
-		if inner != nil {
-			if u, ok := inner["usage"].(map[string]any); ok && len(u) > 0 {
-				it.usage.SetIfEmpty(u)
-			}
+		if rejected := detectModelRejection(200, inner); rejected != nil {
+			return nil, rejected
+		}
+		if detail, ok := inner["error"].(map[string]any); ok && len(detail) > 0 {
+			return nil, &UpstreamStatusError{Status: 502, Detail: clip(body, 400)}
+		}
+		if !isInnerChatChunk(inner) {
+			continue
 		}
 		cleaned := CleanChunk(body)
-		if cleaned == "" {
-			if err == io.EOF {
-				return nil, io.EOF
+		if u, ok := inner["usage"].(map[string]any); ok && len(u) > 0 {
+			it.usage.SetIfEmpty(u)
+			if cleaned == "" {
+				// A noise-only delta may still carry valid terminal usage.
+				inner["choices"] = []any{}
+				cleaned = marshalNoEscape(inner)
 			}
+		}
+		if cleaned == "" {
 			continue
 		}
-		frame := []byte("data: " + cleaned + "\n\n")
-		if err == io.EOF {
-			// 最后一帧：标记流结束，下一次调用返回 io.EOF
-			it.closed = true
-			return frame, nil
-		}
-		return frame, nil
+		it.chunks++
+		return []byte("data: " + cleaned + "\n\n"), nil
 	}
+}
+
+// isInnerChatChunk ignores role-only openers and metadata, without requiring text.
+func isInnerChatChunk(chunk map[string]any) bool {
+	if usage, ok := chunk["usage"].(map[string]any); ok && len(usage) > 0 {
+		return true
+	}
+	for _, item := range anyList(chunk["choices"]) {
+		choice, _ := item.(map[string]any)
+		if finish, _ := choice["finish_reason"].(string); strings.TrimSpace(finish) != "" {
+			return true
+		}
+		delta, _ := choice["delta"].(map[string]any)
+		for _, key := range []string{"content", "reasoning_content", "reasoning", "tool_calls", "function_call", "refusal"} {
+			if truthy(delta[key]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // envelopeStatusOK statusCodeValue in (nil, 200, "200")。
@@ -1557,6 +1592,7 @@ func (lr *leakRecover) finishStream() {
 // 防止客户端/中间代理空闲超时断开；单次空闲超过 idleLimit 返回错误。
 // 读协程把上游帧送入队列，Next 只在空闲时补心跳，保证顺序与错误传播。
 type heartbeatIter struct {
+	ctx       context.Context
 	src       FrameIter
 	interval  time.Duration
 	idleLimit time.Duration
@@ -1574,10 +1610,17 @@ type hbItem struct {
 // WithHeartbeat 包装 FrameIter。interval <= 0 时退化为直通；
 // idleLimit <= 0 时用默认 900s。
 func WithHeartbeat(src FrameIter, interval, idleLimit time.Duration) FrameIter {
+	return withHeartbeatContext(context.Background(), src, interval, idleLimit)
+}
+
+func withHeartbeatContext(ctx context.Context, src FrameIter, interval, idleLimit time.Duration) FrameIter {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if idleLimit <= 0 {
 		idleLimit = 900 * time.Second
 	}
-	return &heartbeatIter{src: src, interval: interval, idleLimit: idleLimit, ch: make(chan hbItem, 16)}
+	return &heartbeatIter{ctx: ctx, src: src, interval: interval, idleLimit: idleLimit, ch: make(chan hbItem, 16)}
 }
 
 func (h *heartbeatIter) Next() ([]byte, error) {
@@ -1589,8 +1632,15 @@ func (h *heartbeatIter) Next() ([]byte, error) {
 		go func() {
 			defer close(h.ch)
 			for {
+				if h.ctx.Err() != nil {
+					return
+				}
 				frame, err := h.src.Next()
-				h.ch <- hbItem{frame: frame, err: err}
+				select {
+				case h.ch <- hbItem{frame: frame, err: err}:
+				case <-h.ctx.Done():
+					return
+				}
 				if err != nil {
 					return
 				}
@@ -1602,8 +1652,13 @@ func (h *heartbeatIter) Next() ([]byte, error) {
 	defer timer.Stop()
 	for {
 		select {
+		case <-h.ctx.Done():
+			return nil, h.ctx.Err()
 		case item, ok := <-h.ch:
 			if !ok {
+				if err := h.ctx.Err(); err != nil {
+					return nil, err
+				}
 				return nil, io.EOF
 			}
 			if item.err != nil {
@@ -1995,10 +2050,10 @@ func containsNamedToolEcho(text string, allowedNames map[string]bool) bool {
 // _sse_guard_unstructured_tool_echo）：正文仍即时输出，finish/usage/[DONE]
 // 延后到流末；若本轮没有任何结构化 tool_calls 且正文命中伪调用 -> 报错。
 type unstructuredEchoGuard struct {
-	src       FrameIter
-	allowed   map[string]bool
-	content   strings.Builder
-	hasCalls  bool
+	src      FrameIter
+	allowed  map[string]bool
+	content  strings.Builder
+	hasCalls bool
 	deferred [][]byte
 	failErr  error
 	done     bool
@@ -2095,6 +2150,8 @@ func (g *unstructuredEchoGuard) observe(frame []byte) {
 
 // ChatStreamOptions 流式转换选项。
 type ChatStreamOptions struct {
+	// Context cancels heartbeat delivery. The caller still owns closing the upstream reader.
+	Context context.Context
 	// AllowedToolNames 客户端本次请求声明的工具名（泄漏回读守卫）；
 	// nil 表示未声明 tools。
 	AllowedToolNames map[string]bool
@@ -2137,7 +2194,7 @@ func NewChatStream(r io.Reader, opts ChatStreamOptions) FrameIter {
 	// hub 4be8084：正文里的具名伪工具调用必须在成功收尾前拦截。
 	src = GuardUnstructuredToolEcho(src, opts.AllowedToolNames)
 	if opts.HeartbeatInterval > 0 {
-		src = WithHeartbeat(src, opts.HeartbeatInterval, opts.IdleLimit)
+		src = withHeartbeatContext(opts.Context, src, opts.HeartbeatInterval, opts.IdleLimit)
 	}
 	return &chatStream{src: src}
 }

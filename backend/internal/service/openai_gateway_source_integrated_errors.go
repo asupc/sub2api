@@ -11,22 +11,20 @@ package service
 // 接入了平台分类，两条 CC 回退路径（Claude Code 的 /v1/messages 落点）遗漏——
 // 本文件把分派收敛为单点，三条路径共用。
 //
-// trae 不在此分派：其建流前错误按分类表由既有通用链处理（401/403/429/5xx
-// 语义与通用链一致），流内错误在 wrapTraeChatResponse 内处置。
+// Trae 仅接管可明确识别的 4027 请求拒绝；其余 HTTP 错误沿用通用链。
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/qoder"
 	"github.com/gin-gonic/gin"
 )
 
 // handleSourceIntegratedUpstreamError 分派源码集成平台的 >=400 上游响应到
-// 平台专属处理。返回 (handled, failoverErr)：
-//   - handled=false：该平台/类别未接管，调用方继续走既有通用 failover 链；
-//   - handled=true 且 failoverErr 非 nil：平台分类判定需换号（账号状态已按
-//     平台语义处置）；
-//   - handled=true 且 failoverErr=nil：确定性拒绝按上游原文透传（不换号）。
+// 平台专属处理。handled=false 时继续通用链；handled=true 且 err=nil 时
+// 保留既有错误透传。非 nil 错误交 handler：区分可换号错误与选定的请求级拒绝。
 func (s *OpenAIGatewayService) handleSourceIntegratedUpstreamError(
 	ctx context.Context,
 	c *gin.Context,
@@ -35,16 +33,70 @@ func (s *OpenAIGatewayService) handleSourceIntegratedUpstreamError(
 	respBody []byte,
 	upstreamMsg string,
 	upstreamModel string,
-) (bool, *UpstreamFailoverError) {
+) (bool, error) {
 	if account == nil {
 		return false, nil
 	}
 	switch account.Platform {
 	case PlatformWorkbuddy:
-		return s.handleWorkbuddyUpstreamError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel)
+		handled, failover := s.handleWorkbuddyUpstreamError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel)
+		if failover != nil {
+			return handled, failover
+		}
+		return handled, nil
 	case PlatformQoder:
-		return s.handleQoderUpstreamError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel)
-	default:
-		return false, nil
+		if rejected := qoder.DetectModelRejection(resp.StatusCode, respBody); rejected != nil {
+			return true, markCCPlatformError(c, ccQoderModelRejection(rejected))
+		}
+		handled, failover := s.handleQoderUpstreamError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel)
+		if failover != nil {
+			return handled, failover
+		}
+		return handled, nil
+	case PlatformTrae:
+		if rejected := traeToolSchemaRejectionFromHTTP(respBody); rejected != nil {
+			return true, markCCPlatformError(c, rejected)
+		}
 	}
+	return false, nil
+}
+
+// CCPlatformError is a source-integrated platform failure whose sanitized response
+// must be written by the inbound handler, not by the upstream SSE converter.
+type CCPlatformError struct {
+	Status        int
+	Type          string
+	Code          string
+	Message       string
+	RequestScoped bool
+	usage         *OpenAIUsage
+}
+
+func (e *CCPlatformError) Error() string { return e.Message }
+
+func ccQoderModelRejection(rejected *qoder.ModelRejectionError) *CCPlatformError {
+	return &CCPlatformError{Status: rejected.Status, Type: "invalid_request_error", Code: "upstream_model_rejected",
+		Message: "The upstream rejected the requested model. Verify the model ID and try again with a supported model.", RequestScoped: true}
+}
+
+func qoderSelectedStreamError(err error) error {
+	var rejected *qoder.ModelRejectionError
+	switch {
+	case errors.As(err, &rejected):
+		return ccQoderModelRejection(rejected)
+	case errors.Is(err, qoder.ErrEmptyUpstreamStream):
+		return &CCPlatformError{Status: http.StatusBadGateway, Type: "upstream_error", Code: "upstream_empty_stream",
+			Message: "The upstream returned an empty response stream."}
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return err
+	}
+	return nil
+}
+
+func markCCPlatformError(c *gin.Context, err error) error {
+	var selected *CCPlatformError
+	if errors.As(err, &selected) && selected.RequestScoped {
+		MarkOpsRequestScopedError(c, selected.Type)
+	}
+	return err
 }

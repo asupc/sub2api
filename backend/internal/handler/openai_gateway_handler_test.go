@@ -29,6 +29,58 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+func TestCCPlatformFailureWritesOneProtocolTerminal(t *testing.T) {
+	h := &OpenAIGatewayHandler{}
+	for _, tc := range []struct {
+		path, marker string
+		anthropic    bool
+	}{
+		{"/v1/chat/completions", "data: {\"error\":", false},
+		{"/v1/messages", "event: error\n", true},
+		{"/v1/responses", "event: response.failed\n", false},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			for _, committed := range []bool{false, true} {
+				for _, requestScoped := range []bool{false, true} {
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, tc.path, nil)
+					if committed {
+						c.Header("Content-Type", "text/event-stream")
+						_, _ = c.Writer.WriteString(": ping\n\n")
+						c.Writer.Flush()
+					}
+					failure := &service.CCPlatformError{Status: http.StatusBadGateway, Type: "upstream_error", Message: "Empty upstream stream", Code: "upstream_empty_stream"}
+					if requestScoped {
+						failure = &service.CCPlatformError{Status: http.StatusNotFound, Type: "invalid_request_error", Message: "Model rejected", Code: "upstream_model_rejected", RequestScoped: true}
+					}
+					require.Same(t, failure, h.writeCCPlatformFailure(c, fmt.Errorf("wrapped: %w", failure), tc.anthropic))
+					h.writeCCPlatformFailure(c, failure, tc.anthropic)
+					require.Equal(t, requestScoped, service.IsOpsRequestScopedError(c))
+					body := rec.Body.String()
+					require.Equal(t, 1, strings.Count(body, failure.Message))
+					require.NotContains(t, body, "[DONE]")
+					ops, exists := service.GetOpsStreamError(c)
+					require.Equal(t, committed, exists)
+					if committed {
+						require.Equal(t, http.StatusOK, rec.Code)
+						require.Contains(t, body, tc.marker)
+						require.Equal(t, failure.Status, ops.IntendedStatus)
+						require.Equal(t, requestScoped, ops.RequestScoped)
+						require.Equal(t, !requestScoped, ops.CountTowardsSLA)
+					} else {
+						require.Equal(t, failure.Status, rec.Code)
+						require.Equal(t, failure.Message, gjson.Get(body, "error.message").String())
+						if tc.anthropic {
+							require.Equal(t, "error", gjson.Get(body, "type").String())
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestOpenAIHandleStreamingAwareError_JSONEscaping(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/google/uuid"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -46,4 +47,20 @@ func (c *geminiTokenCache) AcquireRefreshLock(ctx context.Context, cacheKey stri
 func (c *geminiTokenCache) ReleaseRefreshLock(ctx context.Context, cacheKey string) error {
 	key := fmt.Sprintf("%s%s", oauthRefreshLockKeyPrefix, cacheKey)
 	return c.rdb.Del(ctx, key).Err()
+}
+
+func (c *geminiTokenCache) AcquireWorkbuddyRefreshLock(ctx context.Context, cacheKey string, ttl time.Duration) (string, error) {
+	owner, err := uuid.NewRandom()
+	if err != nil {
+		return "", err
+	}
+	acquired, err := c.rdb.SetNX(ctx, oauthRefreshLockKeyPrefix+cacheKey, owner.String(), ttl).Result()
+	if err != nil || !acquired {
+		return "", err
+	}
+	return owner.String(), nil
+}
+
+func (c *geminiTokenCache) ReleaseWorkbuddyRefreshLock(ctx context.Context, cacheKey, owner string) error {
+	return leaderLockReleaseScript.Run(ctx, c.rdb, []string{oauthRefreshLockKeyPrefix + cacheKey}, owner).Err()
 }

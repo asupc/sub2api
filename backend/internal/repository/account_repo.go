@@ -1515,7 +1515,11 @@ func (r *accountRepository) BatchUpdateLastUsed(ctx context.Context, updates map
 
 func (r *accountRepository) SetError(ctx context.Context, id int64, errorMsg string) error {
 	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id)).
+		Where(dbaccount.IDEQ(id), dbaccount.Or(
+			dbaccount.PlatformNEQ(service.PlatformWorkbuddy),
+			dbaccount.ErrorMessageIsNil(),
+			dbaccount.ErrorMessageNEQ(service.WorkbuddyRefreshRevokedReason),
+		)).
 		SetStatus(service.StatusError).
 		SetErrorMessage(errorMsg).
 		SetSchedulable(false).
@@ -1665,6 +1669,16 @@ func (r *accountRepository) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformOpenAI, expectedCredentials, expectedProxyID, credentials)
 }
 
+func (r *accountRepository) UpdateWorkbuddyOAuthCredentialsIfUnchanged(
+	ctx context.Context,
+	id int64,
+	expectedCredentials map[string]any,
+	expectedProxyID *int64,
+	credentials map[string]any,
+) (bool, error) {
+	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformWorkbuddy, expectedCredentials, expectedProxyID, credentials)
+}
+
 func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 	ctx context.Context,
 	id int64,
@@ -1688,6 +1702,8 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 		WITH updated AS (
 		UPDATE accounts AS a
 		SET credentials = $1::jsonb,
+			extra = CASE WHEN $3 = 'workbuddy' AND a.extra ? 'wb_session_strikes'
+				THEN jsonb_set(a.extra, '{wb_session_strikes}', '0'::jsonb) ELSE a.extra END,
 			updated_at = NOW()
 		WHERE a.id = $2
 			AND a.deleted_at IS NULL
@@ -1696,6 +1712,11 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 			AND a.credentials = $5::jsonb
 			AND a.proxy_id IS NOT DISTINCT FROM $6
 			AND ($3 <> 'openai' OR a.parent_account_id IS NULL)
+			AND ($3 <> 'workbuddy' OR COALESCE(a.error_message, '') NOT IN (
+				'wb_session_dead', 'wb_refresh_revoked: WorkBuddy refresh token rejected (12153); reauthorization required'
+			))
+			AND ($3 <> 'workbuddy' OR COALESCE(a.error_message, '') NOT LIKE 'wb_token_refresh_failed:%code=12153%')
+			AND ($3 <> 'workbuddy' OR COALESCE(a.error_message, '') NOT LIKE 'wb_token_refresh_failed:%"code":12153%')
 		RETURNING a.id
 		)
 		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
@@ -1734,12 +1755,34 @@ func (r *accountRepository) SetGrokOAuthRefreshErrorIfCredentialsUnchanged(
 	expectedProxyID *int64,
 	errorMsg string,
 ) (bool, error) {
+	return r.setOAuthRefreshErrorIfCredentialsUnchanged(ctx, id, service.PlatformGrok, expectedCredentials, expectedProxyID, service.StatusActive, nil, errorMsg)
+}
+
+func (r *accountRepository) SetTraeOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error) {
+	return r.setOAuthRefreshErrorIfCredentialsUnchanged(ctx, id, service.PlatformTrae, expectedCredentials, expectedProxyID, service.StatusActive, nil, errorMsg)
+}
+
+func (r *accountRepository) SetWorkbuddyOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, expectedStatus, expectedError, errorMsg string) (bool, error) {
+	return r.setOAuthRefreshErrorIfCredentialsUnchanged(ctx, id, service.PlatformWorkbuddy, expectedCredentials, expectedProxyID, expectedStatus, &expectedError, errorMsg)
+}
+
+func (r *accountRepository) setOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, platform string, expectedCredentials map[string]any, expectedProxyID *int64, expectedStatus string, expectedError *string, errorMsg string) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
 	}
 	expectedJSON, err := json.Marshal(normalizeJSONMap(expectedCredentials))
 	if err != nil {
 		return false, err
+	}
+	status := service.StatusError
+	if platform == service.PlatformWorkbuddy && expectedStatus == service.StatusDisabled {
+		status = expectedStatus // Keep an administrator-disabled row disabled.
+	}
+	args := []any{status, errorMsg, id, platform, service.AccountTypeOAuth, expectedStatus, string(expectedJSON), expectedProxyID, service.SchedulerOutboxEventAccountChanged}
+	errorPredicate := ""
+	if expectedError != nil {
+		errorPredicate = `AND COALESCE(a.error_message, '') = $10`
+		args = append(args, *expectedError)
 	}
 	result, err := r.sql.ExecContext(ctx, `
 		WITH updated AS (
@@ -1755,21 +1798,12 @@ func (r *accountRepository) SetGrokOAuthRefreshErrorIfCredentialsUnchanged(
 			AND a.status = $6
 			AND a.credentials = $7::jsonb
 			AND a.proxy_id IS NOT DISTINCT FROM $8
+			`+errorPredicate+`
 		RETURNING a.id
 		)
 		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
 		SELECT $9, updated.id, NULL, NULL FROM updated
-	`,
-		service.StatusError,
-		errorMsg,
-		id,
-		service.PlatformGrok,
-		service.AccountTypeOAuth,
-		service.StatusActive,
-		string(expectedJSON),
-		expectedProxyID,
-		service.SchedulerOutboxEventAccountChanged,
-	)
+	`, args...)
 	if err != nil {
 		return false, err
 	}
@@ -1921,6 +1955,31 @@ func (r *accountRepository) syncSchedulerAccountSnapshots(ctx context.Context, a
 			logger.LegacyPrintf("repository.account", "[Scheduler] batch sync account snapshot write failed: id=%d err=%v", account.ID, err)
 		}
 	}
+}
+
+// RecoverWorkbuddyNoCreditIfUnchanged never clears a revocation that a stale
+// quota request did not observe. Status restoration and rescheduling are atomic.
+func (r *accountRepository) RecoverWorkbuddyNoCreditIfUnchanged(ctx context.Context, id int64) (bool, error) {
+	result, err := r.sql.ExecContext(ctx, `
+		WITH updated AS (
+		UPDATE accounts AS a
+		SET status = $1, error_message = '', schedulable = TRUE, updated_at = NOW()
+		WHERE a.id = $2 AND a.deleted_at IS NULL AND a.platform = $3
+			AND a.status = $4 AND a.error_message = $5
+		RETURNING a.id
+		)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $6, updated.id, NULL, NULL FROM updated
+	`, service.StatusActive, id, service.PlatformWorkbuddy, service.StatusError, service.WorkbuddyNoCreditReason, service.SchedulerOutboxEventAccountChanged)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil || changed == 0 {
+		return false, err
+	}
+	r.syncSchedulerAccountSnapshotDetached(ctx, id)
+	return true, nil
 }
 
 func (r *accountRepository) ClearError(ctx context.Context, id int64) error {

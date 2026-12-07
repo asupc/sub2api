@@ -65,6 +65,117 @@ func wbNewForwardContext(body []byte) (*gin.Context, *bytes.Buffer) {
 	return c, rec.Body
 }
 
+func TestCCPlatformWorkbuddyTerminatesOnlyOnValidEOF(t *testing.T) {
+	const opener = `data: {"id":"upstream","choices":[{"delta":{"role":"assistant"}}]}` + "\n\n"
+	const partial = `data: {"id":"upstream","choices":[{"delta":{"content":"partial"}}]}` + "\n\n"
+	const usage = `data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":2}}` + "\n\n"
+	const finish = `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+	const explicit = `data: {"choices":[],"usage":{"prompt_tokens":11}}{"error":{"message":"not a successful stream"}}` + "\n\n"
+	account := wbGatewayAccount("cn")
+	for _, tc := range []struct {
+		name, body, expectedCode string
+		failover, cancel         bool
+	}{
+		{name: "empty", failover: true},
+		{name: "preamble only", body: opener, failover: true},
+		{name: "empty usage is not terminal", body: opener + `data: {"usage":{}}` + "\n\n", failover: true},
+		{name: "partial", body: partial, expectedCode: OpenAIUpstreamStreamTruncatedCode},
+		{name: "finish", body: partial + finish},
+		{name: "usage", body: partial + usage},
+		{name: "done", body: partial + "data: [DONE]\n\n"},
+		{name: "explicit error even after glued terminal usage", body: partial + explicit, expectedCode: "upstream_stream_error"},
+		{name: "client canceled", body: partial, cancel: true},
+	} {
+		for _, protocol := range []string{"messages", "responses"} {
+			t.Run(tc.name+"/"+protocol, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+protocol, nil)
+				if tc.cancel {
+					ctx, cancel := context.WithCancel(c.Request.Context())
+					cancel()
+					c.Request = c.Request.WithContext(ctx)
+				}
+				resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}
+				svc := &OpenAIGatewayService{}
+				var result *OpenAIForwardResult
+				var err error
+				terminal := "event: message_stop"
+				if protocol == "messages" {
+					result, err = svc.streamChatCompletionsAsAnthropic(c, resp, "m", "m", "m", nil, nil, time.Now(), account)
+				} else {
+					terminal = "event: response.completed"
+					result, err = svc.streamChatCompletionsAsResponses(c, resp, "m", nil, nil, false, nil, "m", "m", nil, nil, time.Now(), account)
+				}
+				switch {
+				case tc.cancel:
+					require.ErrorIs(t, err, context.Canceled)
+					require.NotContains(t, rec.Body.String(), terminal)
+				case tc.failover:
+					var failover *UpstreamFailoverError
+					require.ErrorAs(t, err, &failover)
+					require.False(t, c.Writer.Written())
+				case tc.expectedCode != "":
+					var failure *CCPlatformError
+					require.ErrorAs(t, err, &failure)
+					require.Equal(t, tc.expectedCode, failure.Code)
+					require.NotContains(t, rec.Body.String(), terminal)
+					require.Contains(t, rec.Body.String(), "partial")
+					if strings.Contains(tc.body, "prompt_tokens") {
+						require.Equal(t, 11, result.Usage.InputTokens)
+					}
+				default:
+					require.NoError(t, err)
+					require.Contains(t, rec.Body.String(), terminal)
+				}
+			})
+		}
+	}
+
+	svc := &OpenAIGatewayService{}
+	for _, tc := range []struct {
+		status int
+		body   string
+		check  func(*http.Response, error)
+	}{
+		{http.StatusOK, partial, func(_ *http.Response, err error) { require.ErrorIs(t, err, ErrOpenAIUpstreamStreamTruncated) }},
+		{http.StatusOK, partial + finish, func(resp *http.Response, err error) {
+			require.NoError(t, err)
+			require.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+		}},
+		{http.StatusTooManyRequests, `{"error":{"message":"upstream HTTP error"}}`, func(resp *http.Response, err error) {
+			require.NoError(t, err)
+			body, readErr := io.ReadAll(resp.Body)
+			require.NoError(t, readErr)
+			require.Contains(t, string(body), "upstream HTTP error")
+		}},
+	} {
+		resp := &http.Response{StatusCode: tc.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}
+		tc.check(resp, svc.wrapWorkbuddyChatResponse(resp, false, "m"))
+		_ = resp.Body.Close()
+	}
+	for _, raw := range []string{partial, partial + finish, partial + explicit} {
+		c, out := wbNewForwardContext(nil)
+		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(raw))}
+		_, err := svc.streamRawChatCompletions(c, resp, account, "m", "m", "m", nil, nil, time.Now(), 1)
+		if raw == partial {
+			require.Error(t, err)
+			code, _, ok := OpenAIUpstreamStreamReadErrorDetails(err)
+			require.True(t, ok)
+			require.Equal(t, OpenAIUpstreamStreamTruncatedCode, code)
+		} else if raw == partial+explicit {
+			var failure *CCPlatformError
+			require.ErrorAs(t, err, &failure)
+			require.Equal(t, "upstream_stream_error", failure.Code)
+			require.NotContains(t, out.String(), "[DONE]")
+			require.NotContains(t, out.String(), "not a successful stream")
+		} else {
+			require.NoError(t, err)
+		}
+		require.Contains(t, out.String(), "partial")
+	}
+}
+
 func TestWorkbuddyForward_StreamTransportAndSSERelay(t *testing.T) {
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
 		StatusCode: http.StatusOK,

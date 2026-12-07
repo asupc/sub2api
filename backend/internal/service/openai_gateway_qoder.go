@@ -241,9 +241,9 @@ func qoderNextGatewayRequest(account *Account, req *http.Request, body []byte) (
 // qoderStreamBody 把管道读端包装为可 Close 的响应体：Close 取消读端，
 // 让后台转换 goroutine 经写失败退出，不泄漏。
 type qoderStreamBody struct {
-	reader io.Reader
-	closer io.Closer
-	ctx    context.Context
+	reader        io.ReadCloser
+	closeUpstream func()
+	ctx           context.Context
 }
 
 func (b *qoderStreamBody) Read(p []byte) (int, error) {
@@ -263,28 +263,25 @@ func (b *qoderStreamBody) Read(p []byte) (int, error) {
 	case result := <-done:
 		return result.n, result.err
 	case <-b.ctx.Done():
-		_ = b.closer.Close()
-		result := <-done
-		_ = result
+		_ = b.Close()
+		<-done
 		return 0, b.ctx.Err()
 	}
 }
-func (b *qoderStreamBody) Close() error { return b.closer.Close() }
+
+func (b *qoderStreamBody) Close() error {
+	err := b.reader.Close()
+	b.closeUpstream()
+	return err
+}
 
 // wrapQoderChatResponse 把 qoder 上游响应（恒为私有 SSE 信封）转换为下游期望的
 // 形态后替换 resp.Body，使既有 CC 中继（流式透传 / 非流式缓冲）无需感知 qoder：
 //
-//   - 客户端要流式：Body 替换为 NewChatStream 管道（OpenAI SSE + 心跳 + 必发
-//     [DONE]），转换在后台 goroutine 中进行；流内错误合成错误帧 + [DONE] 转发
-//     给客户端，同时做账号级分类处置。首帧若即错误信封（10605 排队等），改为
-//     合成错误状态交调用方 failover 链换号重试（should_retry_envelope 语义：
-//     未向客户端写出任何字节前不放弃换号）；
-//   - 客户端要非流式：本地 Aggregate 成单个 chat.completion JSON；上游在流内
-//     报错时按 classifyQoderUpstreamFailure 合成 HTTP 错误状态，交由调用方的
-//     既有错误链（failover / 账号处置）统一处理。
-//
-// origBody 为编码改写前的原始 OpenAI 请求体（解析 model 与 tools 声明）。
-func (s *OpenAIGatewayService) wrapQoderChatResponse(ctx context.Context, account *Account, resp *http.Response, clientStream bool, origBody []byte) error {
+// 流式先探测首帧；心跳只维持连接，不意味着请求成功。模型拒绝和空流
+// 通过管道错误交给消费端（不补 [DONE]）。其他错误保持原有账号处置和帧格式。
+// 非流式聚合复用同一错误分类。onSuccess 只在确实成功转换后登记缓存保温。
+func (s *OpenAIGatewayService) wrapQoderChatResponse(ctx context.Context, account *Account, resp *http.Response, clientStream bool, origBody []byte, heartbeatInterval time.Duration, onSuccess func()) error {
 	if s == nil || account == nil || resp == nil || resp.Body == nil || resp.StatusCode >= 400 {
 		return nil
 	}
@@ -294,100 +291,75 @@ func (s *OpenAIGatewayService) wrapQoderChatResponse(ctx context.Context, accoun
 	allowed := qoder.ToolNamesFromPayload(payload)
 
 	if clientStream {
-		// 先捕获上游 body 再启动转换 goroutine：goroutine 内惰性读 resp.Body
-		// 会与下方 resp.Body = pipe 赋值构成数据竞争（转换器可能把输出管道当
-		// 输入，自环死锁）。
 		upstreamBody := resp.Body
+		streamCtx, cancel := context.WithCancel(ctx)
+		var closeOnce sync.Once
+		closeUpstream := func() {
+			closeOnce.Do(func() {
+				cancel()
+				_ = upstreamBody.Close()
+			})
+		}
 		it := qoder.NewChatStream(upstreamBody, qoder.ChatStreamOptions{
+			Context:           streamCtx,
 			AllowedToolNames:  allowed,
 			ToolEchoLenient:   qoder.ToolEchoLenient(),
-			HeartbeatInterval: qoderHeartbeatInterval,
+			HeartbeatInterval: heartbeatInterval,
 		})
-		// 首帧同步探测（qoder_proxy.py should_retry_envelope L3917-3934：401/403/429
-		// 与瞬时错误在**尚未向客户端写出任何字节**前值得重开上游换号重试）。
-		// 10605 排队等错误信封恒为上游首帧：取到错误时按非流式分支合成错误状态
-		// 与错误体，交调用方既有 failover 链换号（对应 Python 的 reopen），而不是
-		// 把 200 + 错误帧写给客户端——首字节写出后 failover 链无法再换号。探测不
-		// 改变客户端可见时序：streamRawChatCompletions 的静默拒绝门控本就把客户端
-		// 输出压到首帧内容之后；慢上游时探测至多等到首个心跳帧（15s）。
+		// The probe releases a heartbeat immediately, but only a clean terminal
+		// outcome qualifies for keepalive registration.
 		firstFrame, firstErr := it.Next()
 		if firstErr != nil {
-			code, detail := qoderLearnStreamError(account, model, firstErr)
-			s.applyQoderUpstreamFailurePolicy(ctx, account, code, detail)
-			status := classifyQoderUpstreamFailure(code, detail)
-			errBody, _ := json.Marshal(qoderClientErrorPayload(code, detail))
-			_ = upstreamBody.Close()
-			resp.StatusCode = status
-			resp.Status = fmt.Sprintf("%d %s", status, http.StatusText(status))
-			resp.Body = io.NopCloser(strings.NewReader(string(errBody)))
-			resp.Header.Set("Content-Type", "application/json")
-			resp.Header.Del("Content-Length")
-			resp.ContentLength = int64(len(errBody))
-			return nil
+			cancel()
+			return s.handleQoderWrappedStreamError(ctx, account, resp, model, firstErr)
 		}
 		pipeReader, pipeWriter := io.Pipe()
 		go func() {
-			var streamErr error
-			if len(firstFrame) > 0 {
-				// 首帧写失败（客户端已断开）不单独收尾：落入循环后首次写出错即
-				// 退出，走下方统一收尾（关 body + 排空迭代器）。
-				_, _ = pipeWriter.Write(firstFrame)
-			}
-			for {
-				frame, err := it.Next()
+			defer closeUpstream()
+			defer pipeWriter.Close()
+			for frame := firstFrame; ; {
+				// Register before the consumer can stop reading on [DONE].
+				if bytes.Equal(frame, []byte("data: [DONE]\n\n")) && onSuccess != nil && streamCtx.Err() == nil {
+					onSuccess()
+				}
+				if _, err := pipeWriter.Write(frame); err != nil {
+					return
+				}
+				next, err := it.Next()
 				if err == io.EOF {
-					break
+					return
 				}
 				if err != nil {
-					streamErr = err
-					break
+					if selected := qoderSelectedStreamError(err); selected != nil {
+						_ = pipeWriter.CloseWithError(selected)
+						return
+					}
+					if streamCtx.Err() == nil {
+						code, detail := qoderLearnStreamError(account, model, err)
+						s.applyQoderUpstreamFailurePolicy(ctx, account, code, detail)
+						frame, _ := json.Marshal(qoderClientErrorPayload(code, detail))
+						if _, err := pipeWriter.Write([]byte("data: " + string(frame) + "\n\n")); err == nil {
+							_, _ = pipeWriter.Write([]byte("data: [DONE]\n\n"))
+						}
+					}
+					return
 				}
-				if _, werr := pipeWriter.Write(frame); werr != nil {
-					break // 客户端已断开，退出并释放上游
-				}
+				frame = next
 			}
-			_ = upstreamBody.Close()
-			// 客户端提前断开时必须排空迭代器：WithHeartbeat 的读协程可能阻塞在
-			// 16 深度缓冲 channel 的发送上，仅 Close 底层 body 不足以让它退出
-			//（它卡在送帧而非读帧）；持续消费至错误/EOF，读协程才能在拿到读错
-			// 误后自然收尾，否则 goroutine 泄漏。正常 EOF 路径迭代器已终态，
-			// 首次调用即返回，无额外开销。
-			for {
-				if _, derr := it.Next(); derr != nil {
-					break
-				}
-			}
-			if streamErr != nil {
-				code, detail := qoderLearnStreamError(account, model, streamErr)
-				s.applyQoderUpstreamFailurePolicy(ctx, account, code, detail)
-				frame, _ := json.Marshal(qoderClientErrorPayload(code, detail))
-				_, _ = pipeWriter.Write([]byte("data: " + string(frame) + "\n\n"))
-				_, _ = pipeWriter.Write([]byte("data: [DONE]\n\n"))
-			}
-			_ = pipeWriter.Close()
 		}()
-		resp.Body = &qoderStreamBody{reader: pipeReader, closer: pipeReader, ctx: ctx}
+		resp.Body = &qoderStreamBody{reader: pipeReader, closeUpstream: closeUpstream, ctx: ctx}
 		resp.Header.Set("Content-Type", "text/event-stream")
 		resp.Header.Del("Content-Length")
+		resp.ContentLength = -1
 		return nil
 	}
 
 	usage := &qoder.UsageHolder{}
 	agg, aggErr := qoder.AggregateStream(resp.Body, model, usage, allowed)
-	_ = resp.Body.Close()
 	if aggErr != nil {
-		code, detail := qoderLearnStreamError(account, model, aggErr)
-		s.applyQoderUpstreamFailurePolicy(ctx, account, code, detail)
-		status := classifyQoderUpstreamFailure(code, detail)
-		errBody, _ := json.Marshal(qoderClientErrorPayload(code, detail))
-		resp.StatusCode = status
-		resp.Status = fmt.Sprintf("%d %s", status, http.StatusText(status))
-		resp.Body = io.NopCloser(strings.NewReader(string(errBody)))
-		resp.Header.Set("Content-Type", "application/json")
-		resp.Header.Del("Content-Length")
-		resp.ContentLength = int64(len(errBody))
-		return nil
+		return s.handleQoderWrappedStreamError(ctx, account, resp, model, aggErr)
 	}
+	_ = resp.Body.Close()
 	payloadBytes, err := json.Marshal(qoderAggregatedToCompletion(agg, model))
 	if err != nil {
 		return fmt.Errorf("marshal qoder aggregated response: %w", err)
@@ -396,6 +368,30 @@ func (s *OpenAIGatewayService) wrapQoderChatResponse(ctx context.Context, accoun
 	resp.Header.Set("Content-Type", "application/json")
 	resp.Header.Del("Content-Length")
 	resp.ContentLength = int64(len(payloadBytes))
+	if onSuccess != nil && ctx.Err() == nil {
+		onSuccess()
+	}
+	return nil
+}
+
+func (s *OpenAIGatewayService) handleQoderWrappedStreamError(ctx context.Context, account *Account, resp *http.Response, model string, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if selected := qoderSelectedStreamError(err); selected != nil {
+		return selected
+	}
+	code, detail := qoderLearnStreamError(account, model, err)
+	s.applyQoderUpstreamFailurePolicy(ctx, account, code, detail)
+	status := classifyQoderUpstreamFailure(code, detail)
+	errBody, _ := json.Marshal(qoderClientErrorPayload(code, detail))
+	_ = resp.Body.Close()
+	resp.StatusCode = status
+	resp.Status = fmt.Sprintf("%d %s", status, http.StatusText(status))
+	resp.Body = io.NopCloser(bytes.NewReader(errBody))
+	resp.Header.Set("Content-Type", "application/json")
+	resp.Header.Del("Content-Length")
+	resp.ContentLength = int64(len(errBody))
 	return nil
 }
 

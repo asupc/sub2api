@@ -154,7 +154,9 @@ func (s *OpenAIGatewayService) executeWorkbuddySearchOnce(
 		}, true
 	}
 
-	client := newWorkbuddyUpstreamClient(upstreamModelsProxyURL(account), workbuddySearchClientTimeout)
+	proxyURL := upstreamModelsProxyURL(account)
+	refreshAttempt := workbuddyRefreshAttemptSnapshot(account, "Bearer "+cred.AccessToken, proxyURL)
+	client := newWorkbuddyUpstreamClient(proxyURL, workbuddySearchClientTimeout)
 	out, serr := client.Search(ctx, cred, query, maxResults, meta)
 	if serr == nil {
 		return out, nil, false
@@ -174,6 +176,9 @@ func (s *OpenAIGatewayService) executeWorkbuddySearchOnce(
 	// 与 chat 共享同一套账号状态映射（积分耗尽/限流/SessionDead/WAF/401 触发刷新）。
 	// upstreamModel 传空：搜索没有模型维度，不写模型级冷却。
 	resp := &http.Response{StatusCode: ue.Status, Header: http.Header{}}
+	if refreshAttempt != nil {
+		resp.Request = (&http.Request{}).WithContext(context.WithValue(ctx, workbuddyRefreshAttemptKey{}, refreshAttempt))
+	}
 	if ue.RetryAfter > 0 {
 		resp.Header.Set("Retry-After", fmt.Sprintf("%d", int(ue.RetryAfter.Seconds())))
 	}

@@ -5,11 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/trae"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/workbuddy"
 )
 
 // OAuthRefreshExecutor 各平台实现的 OAuth 刷新执行器
@@ -37,6 +42,46 @@ type GrokOAuthRefreshSuccessRepository interface {
 
 type OpenAIOAuthRefreshSuccessRepository interface {
 	UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, credentials map[string]any) (bool, error)
+}
+
+// WorkbuddyRefreshLockCache uses an owner-checked lease on the existing cache key.
+// WorkBuddy must never fall back to a process-local lock for credential rotation.
+type WorkbuddyRefreshLockCache interface {
+	AcquireWorkbuddyRefreshLock(ctx context.Context, cacheKey string, ttl time.Duration) (owner string, err error)
+	ReleaseWorkbuddyRefreshLock(ctx context.Context, cacheKey, owner string) error
+}
+
+type WorkbuddyOAuthRefreshRepository interface {
+	UpdateWorkbuddyOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, credentials map[string]any) (bool, error)
+	SetWorkbuddyOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, expectedStatus, expectedError, errorMessage string) (bool, error)
+}
+
+const WorkbuddyRefreshRevokedReason = "wb_refresh_revoked: WorkBuddy refresh token rejected (12153); reauthorization required"
+
+const defaultWorkbuddyRefreshPersistTimeout = 10 * time.Second
+
+type workbuddyForcedRefreshKey struct{}
+
+func withWorkbuddyForcedRefresh(ctx context.Context) context.Context {
+	return context.WithValue(ctx, workbuddyForcedRefreshKey{}, true)
+}
+
+func workbuddyExplicitlyRejected(account *Account) bool {
+	// Honor terminal evidence already recorded by the gateway and older refresh code.
+	msg := account.ErrorMessage
+	return msg == WorkbuddyRefreshRevokedReason || msg == "wb_session_dead" ||
+		(strings.HasPrefix(msg, "wb_token_refresh_failed:") &&
+			(strings.Contains(msg, "code=12153") || strings.Contains(msg, `"code":12153`)))
+}
+
+func workbuddyRefreshRejected(cause error) error {
+	return infraerrors.New(http.StatusUnauthorized, "WORKBUDDY_OAUTH_REFRESH_REJECTED", "WorkBuddy refresh token rejected; reauthorization required").WithCause(cause)
+}
+
+func workbuddyTokensChanged(expected, current *Account) bool {
+	return expected.GetCredential("access_token") != current.GetCredential("access_token") ||
+		expected.GetCredential("refresh_token") != current.GetCredential("refresh_token") ||
+		expected.GetCredential("_token_version") != current.GetCredential("_token_version")
 }
 
 const (
@@ -122,12 +167,36 @@ func snapshotOAuthRefreshAccount(account *Account) *Account {
 		return nil
 	}
 	snapshot := *account
-	snapshot.Credentials = shallowCopyMap(account.Credentials)
+	if account.Platform == PlatformWorkbuddy || account.Platform == PlatformTrae {
+		// Freeze nested settings without round-tripping numbers through float64.
+		snapshot.Credentials = cloneOAuthCredentialValue(account.Credentials).(map[string]any)
+	} else {
+		snapshot.Credentials = shallowCopyMap(account.Credentials)
+	}
 	if account.ProxyID != nil {
 		proxyID := *account.ProxyID
 		snapshot.ProxyID = &proxyID
 	}
 	return &snapshot
+}
+
+func cloneOAuthCredentialValue(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(value))
+		for k, v := range value {
+			out[k] = cloneOAuthCredentialValue(v)
+		}
+		return out
+	case []any:
+		out := make([]any, len(value))
+		for i, v := range value {
+			out[i] = cloneOAuthCredentialValue(v)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 // OAuthRefreshAPI 统一的 OAuth Token 刷新入口
@@ -197,6 +266,10 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		return nil, fmt.Errorf("oauth refresh local lock: %w", err)
 	}
 	defer localMu.Unlock()
+
+	if account.Platform == PlatformWorkbuddy {
+		return api.refreshWorkbuddy(ctx, account, executor, cacheKey, refreshWindow)
+	}
 
 	// 1. 获取分布式锁
 	if api.tokenCache != nil {
@@ -295,6 +368,10 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		}
 		return result, nil
 	}
+	var traeRevoked *trae.RefreshTokenRevokedError
+	if attemptedAccount.Platform == PlatformTrae && errors.As(refreshErr, &traeRevoked) {
+		return &OAuthRefreshResult{Account: attemptedAccount}, refreshErr
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// A provider implementation may ignore cancellation and return late
 		// credentials. Never persist them after the attempt/cycle boundary.
@@ -303,7 +380,7 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	if refreshErr != nil {
 		// 竞争恢复：invalid_grant 可能是另一个 worker 已消费了旧 refresh_token
 		// 重新读取 DB，如果 refresh_token 已更新则说明是竞争，返回成功
-		if isInvalidGrantError(refreshErr) {
+		if attemptedAccount.Platform != PlatformTrae && isInvalidGrantError(refreshErr) {
 			if recoveredAccount, recovered := api.tryRecoverFromRefreshRace(ctx, freshAccount); recovered {
 				if requestPath && recoveredAccount.Platform == PlatformGrok {
 					if eligibilityErr := grokOAuthRequestAccountEligibilityError(recoveredAccount); eligibilityErr != nil {
@@ -409,6 +486,127 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		NewCredentials: newCredentials,
 		Account:        freshAccount,
 	}, nil
+}
+
+func (api *OAuthRefreshAPI) refreshWorkbuddy(ctx context.Context, trigger *Account, executor OAuthRefreshExecutor, cacheKey string, refreshWindow time.Duration) (*OAuthRefreshResult, error) {
+	lockCache, ok := api.tokenCache.(WorkbuddyRefreshLockCache)
+	if !ok {
+		return nil, errors.New("WorkBuddy OAuth refresh lease is unavailable")
+	}
+	repo, ok := api.accountRepo.(WorkbuddyOAuthRefreshRepository)
+	if !ok {
+		return nil, errors.New("WorkBuddy OAuth refresh CAS repository is unavailable")
+	}
+	budget := api.lockTTL - defaultWorkbuddyRefreshPersistTimeout - defaultRefreshRepositorySyncTimeout - defaultRefreshLockReleaseTimeout - maxTokenRefreshLockSafetyMargin
+	if budget <= 0 {
+		return nil, errors.New("WorkBuddy OAuth refresh lease is too short for credential persistence")
+	}
+	leaseStart := time.Now()
+	owner, err := lockCache.AcquireWorkbuddyRefreshLock(ctx, cacheKey, api.lockTTL)
+	if err != nil {
+		return nil, fmt.Errorf("acquire WorkBuddy refresh lease: %w", err)
+	}
+	if owner == "" {
+		return &OAuthRefreshResult{LockHeld: true}, nil
+	}
+	releaseLease := true
+	defer func() {
+		if !releaseLease {
+			return // The old token may already have been consumed; do not replay immediately.
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultRefreshLockReleaseTimeout)
+		defer cancel()
+		if err := lockCache.ReleaseWorkbuddyRefreshLock(cleanupCtx, cacheKey, owner); err != nil {
+			slog.Warn("workbuddy_refresh_lease_release_failed", "account_id", trigger.ID, "error", err)
+		}
+	}()
+
+	attemptCtx, cancelAttempt := context.WithDeadline(ctx, leaseStart.Add(budget))
+	defer cancelAttempt()
+	fresh, err := api.accountRepo.GetByID(attemptCtx, trigger.ID)
+	if err != nil {
+		return nil, &oauthRefreshStateUnavailableError{err: err}
+	}
+	force, _ := ctx.Value(workbuddyForcedRefreshKey{}).(bool)
+	requestPath := isOAuthRefreshRequestPath(ctx)
+	if fresh == nil || fresh.ID != trigger.ID || fresh.Platform != PlatformWorkbuddy || fresh.Type != AccountTypeOAuth {
+		return nil, fmt.Errorf("%w: WorkBuddy account is no longer OAuth", errOAuthRefreshAccountStateChanged)
+	}
+	if workbuddyExplicitlyRejected(fresh) {
+		if force {
+			return nil, workbuddyRefreshRejected(nil)
+		}
+		return &OAuthRefreshResult{Account: fresh}, nil
+	}
+	// Manual refresh and the keepalive task historically allow inactive rows;
+	// neither entry may re-enable the row. Request/background refresh stay active-only.
+	if !fresh.IsActive() && (!force || requestPath) {
+		if requestPath {
+			return nil, fmt.Errorf("%w: WorkBuddy account is not active", errOAuthRefreshAccountStateChanged)
+		}
+		return &OAuthRefreshResult{Account: fresh}, nil
+	}
+	if !executor.CanRefresh(fresh) {
+		if force {
+			return nil, infraerrors.New(http.StatusBadRequest, "WORKBUDDY_OAUTH_NO_REFRESH_TOKEN", "no WorkBuddy refresh token is available")
+		}
+		return &OAuthRefreshResult{Account: fresh}, nil
+	}
+	if workbuddyTokensChanged(trigger, fresh) || (!force && !executor.NeedsRefresh(fresh, refreshWindow)) {
+		return &OAuthRefreshResult{Account: fresh}, nil
+	}
+	if err := attemptCtx.Err(); err != nil {
+		return nil, err
+	}
+	attempted := snapshotOAuthRefreshAccount(fresh)
+	credentials, refreshErr := executor.Refresh(attemptCtx, fresh)
+	var rejected *workbuddy.RefreshTokenRejectedError
+	if refreshErr != nil && !errors.As(refreshErr, &rejected) {
+		return &OAuthRefreshResult{Account: attempted}, refreshErr
+	}
+
+	// Complete irreversible provider results despite request cancellation, but
+	// keep all persistence and release within the reserved lease budget.
+	persistDeadline := minTime(time.Now().Add(defaultWorkbuddyRefreshPersistTimeout), leaseStart.Add(api.lockTTL-defaultRefreshRepositorySyncTimeout-defaultRefreshLockReleaseTimeout))
+	persistCtx, cancelPersist := context.WithDeadline(context.WithoutCancel(ctx), persistDeadline)
+	defer cancelPersist()
+	var applied bool
+	if rejected != nil {
+		applied, err = repo.SetWorkbuddyOAuthRefreshErrorIfCredentialsUnchanged(persistCtx, attempted.ID, attempted.Credentials, attempted.ProxyID, attempted.Status, attempted.ErrorMessage, WorkbuddyRefreshRevokedReason)
+	} else if credentials != nil {
+		credentials["_token_version"] = time.Now().UnixMilli()
+		applied, err = repo.UpdateWorkbuddyOAuthCredentialsIfUnchanged(persistCtx, attempted.ID, attempted.Credentials, attempted.ProxyID, credentials)
+	} else {
+		err = errors.New("WorkBuddy refresher returned no credentials")
+	}
+	if err != nil {
+		releaseLease = false
+		return nil, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: %v", errOAuthRefreshCredentialPersist, err)}
+	}
+	if applied && rejected != nil {
+		return &OAuthRefreshResult{Account: attempted}, &accountPermanentRefreshError{err: refreshErr, persistentlyBlocked: true}
+	}
+	current, err := api.accountRepo.GetByID(persistCtx, attempted.ID)
+	if err != nil || current == nil || current.ID != attempted.ID {
+		releaseLease = false
+		return nil, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: durable WorkBuddy account unavailable", errOAuthRefreshCredentialPersist)}
+	}
+	if current.Platform != PlatformWorkbuddy || current.Type != AccountTypeOAuth || (requestPath && !current.IsActive()) {
+		return nil, fmt.Errorf("%w: WorkBuddy account is no longer eligible", errOAuthRefreshAccountStateChanged)
+	}
+	if workbuddyExplicitlyRejected(current) {
+		return &OAuthRefreshResult{Account: current}, workbuddyRefreshRejected(nil)
+	}
+	if applied {
+		return &OAuthRefreshResult{Refreshed: true, Account: current, NewCredentials: credentials}, nil
+	}
+	if workbuddyTokensChanged(attempted, current) {
+		return &OAuthRefreshResult{Account: current}, nil
+	}
+	// On a lost CAS against a metadata/route edit, there is no persisted new
+	// token to report and that old refresh token may already be unusable.
+	releaseLease = false
+	return &OAuthRefreshResult{Account: current}, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: WorkBuddy account changed during refresh", errOAuthRefreshCredentialPersist)}
 }
 
 func hasOpenAIRefreshCredentials(account *Account, credentials map[string]any) bool {

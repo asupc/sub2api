@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -231,19 +232,18 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 	// workbuddy：把正文里的 <think:SUF> 控制 token 拆回 reasoning_content。
 	var thinkTag *workbuddy.ThinkTag
-	if account != nil && account.Platform == PlatformWorkbuddy {
+	workbuddyStream := account != nil && account.Platform == PlatformWorkbuddy
+	if workbuddyStream {
 		thinkTag = &workbuddy.ThinkTag{}
 	}
+	writerSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
+	var pending []apicompat.AnthropicStreamEvent
+	outputStarted := false
 
 	anthropicState := apicompat.NewChatCompletionsToAnthropicStreamState(compositeClientModel(c.Request.Context(), originalModel))
 	clientDisconnected := false
 
-	// 与 responses 兄弟不同：客户端断开后仍继续做事件转换（喂 anthropicState），
-	// 仅跳过写出，保证 finalize 阶段的 usage 汇总不受断开影响。
-	emitChunk := func(chunk *apicompat.ChatCompletionsChunk) {
-		splitWorkbuddyThinkChunk(thinkTag, chunk)
-		// CC chunk → Anthropic events (direct, single state machine)
-		anthropicEvents := apicompat.ChatCompletionsChunkToAnthropicEvents(chunk, anthropicState)
+	writeEvents := func(anthropicEvents []apicompat.AnthropicStreamEvent) {
 		if clientDisconnected {
 			return
 		}
@@ -263,20 +263,45 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		}
 	}
 
-	scan := s.scanCCStream(c, resp, "openai messages chat fallback", requestID, startTime, emitChunk)
-	usage := scan.Usage
-	if fl := flushWorkbuddyThinkChunk(thinkTag); fl != nil {
-		emitChunk(fl)
+	emitChunk := func(chunk *apicompat.ChatCompletionsChunk) {
+		splitWorkbuddyThinkChunk(thinkTag, chunk)
+		// Keep converting even after disconnect for usage and terminal observations.
+		events := apicompat.ChatCompletionsChunkToAnthropicEvents(chunk, anthropicState)
+		if workbuddyStream && !outputStarted {
+			pending = append(pending, events...)
+			outputStarted = ccFallbackHasSemanticOutput(chunk)
+			if outputStarted {
+				writeEvents(pending)
+				pending = nil
+			}
+			return
+		}
+		writeEvents(events)
 	}
-
-	if scan.Err != nil {
+	writeHeartbeat := ccQoderHeartbeatWriter(account, func(line string) {
+		if !clientDisconnected {
+			writeStreamHeaders()
+			_, err := fmt.Fprint(c.Writer, line+"\n\n")
+			clientDisconnected = err != nil
+			if !clientDisconnected {
+				c.Writer.Flush()
+			}
+		}
+	})
+	scan := s.scanCCStream(c, resp, "openai messages chat fallback", requestID, startTime, workbuddyStream, writeHeartbeat, emitChunk)
+	usage := scan.Usage
+	if streamErr := ccFallbackStreamError(c, account, requestID, scan, writerSizeBefore, clientDisconnected); streamErr != nil {
+		var failover *UpstreamFailoverError
+		if errors.As(streamErr, &failover) {
+			return nil, failover
+		}
 		// Broken upstream read: skip finalization so no synthetic message_stop
 		// masks the truncation, and surface the error to flag usage incomplete
 		// (mirrors forwardResponsesViaRawChatCompletions).
 		return &OpenAIForwardResult{
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
-			Usage:                         usage,
+			Usage:                         ccFailureUsage(streamErr, usage),
 			Model:                         originalModel,
 			BillingModel:                  billingModel,
 			UpstreamModel:                 upstreamModel,
@@ -288,9 +313,13 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			Stream:                        true,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  scan.FirstTokenMs,
-			ClientDisconnect:              clientDisconnected,
-		}, fmt.Errorf("stream usage incomplete: %w", scan.Err)
+			ClientDisconnect:              clientDisconnected || c.Request.Context().Err() != nil,
+		}, fmt.Errorf("stream usage incomplete: %w", streamErr)
 	}
+	if fl := flushWorkbuddyThinkChunk(thinkTag); fl != nil {
+		emitChunk(fl)
+	}
+	writeEvents(pending)
 
 	// Finalize: close open blocks + emit message_delta/message_stop.
 	finalEvents := apicompat.FinalizeChatCompletionsAnthropicStream(anthropicState)
@@ -308,7 +337,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		}
 		c.Writer.Flush()
 	}
-	if !scan.SawDone {
+	if !scan.Terminal.sawDone {
 		logCCStreamMissingDoneSentinel("openai messages chat fallback", requestID)
 	}
 

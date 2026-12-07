@@ -4,9 +4,37 @@ package trae
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 )
+
+func TestTraeToolSchemaErrorStopsConversionAndPreservesUsage(t *testing.T) {
+	input := "event: token_usage\ndata: {\"prompt_tokens\":11,\"completion_tokens\":2}\n\n" +
+		"event: error\ndata: {\"code\":\"4027\",\"message\":\"rate limit token expired\"}\n\n" +
+		"event: done\ndata: {}\n\n"
+	var lines []string
+	outcome := StreamConvert(strings.NewReader(input), "id", "m", func(line string) error {
+		lines = append(lines, line)
+		return nil
+	})
+	if !outcome.Error.IsToolSchemaRejection() || outcome.Usage.Prompt != 11 || outcome.SawDone || len(lines) != 0 {
+		t.Fatalf("stream = %+v; lines=%q", outcome, lines)
+	}
+	agg, err, usage := Aggregate(strings.NewReader(input), "id", "m")
+	if !err.IsToolSchemaRejection() || agg != nil || usage.Prompt != 11 {
+		t.Fatalf("aggregate=%v error=%v usage=%+v", agg, err, usage)
+	}
+	_, err, _ = Aggregate(iotestTraeBrokenReader{}, "id", "m")
+	if !errors.Is(err, io.ErrUnexpectedEOF) || err.IsToolSchemaRejection() {
+		t.Fatalf("a broken transport is not a tool schema rejection: %v", err)
+	}
+}
+
+type iotestTraeBrokenReader struct{}
+
+func (iotestTraeBrokenReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 func TestParserHandlesChunkSplitAcrossEventBoundaries(t *testing.T) {
 	parser := &SoloParser{}

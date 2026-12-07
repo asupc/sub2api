@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/trae"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -111,12 +113,16 @@ func applyTraeChatHeaders(header http.Header, account *Account) error {
 // traeStreamBody 把管道读端包装为可 Close 的响应体：Close 取消读端，
 // 让后台转换 goroutine 经写失败退出，不泄漏。
 type traeStreamBody struct {
-	reader io.Reader
-	closer io.Closer
+	reader        *io.PipeReader
+	closeUpstream func()
 }
 
 func (b *traeStreamBody) Read(p []byte) (int, error) { return b.reader.Read(p) }
-func (b *traeStreamBody) Close() error               { return b.closer.Close() }
+func (b *traeStreamBody) Close() error {
+	err := b.reader.Close()
+	b.closeUpstream()
+	return err
+}
 
 // wrapTraeChatResponse 把 trae 上游响应（恒为 SOLO 私有 SSE）转换为下游期望的
 // 形态后替换 resp.Body，使既有 CC 中继（流式透传 / 非流式缓冲）无需感知 trae：
@@ -141,32 +147,48 @@ func (s *OpenAIGatewayService) wrapTraeChatResponse(ctx context.Context, c *gin.
 		// 先取出原始上游 body：goroutine 若按引用读 resp.Body，会拿到下方替换后的
 		// 管道自身（自读自写死锁）。
 		upstreamBody := resp.Body
+		var closeOnce sync.Once
+		closeUpstream := func() { closeOnce.Do(func() { _ = upstreamBody.Close() }) }
 		pipeReader, pipeWriter := io.Pipe()
 		go func() {
 			outcome := trae.StreamConvert(upstreamBody, chatID, model, func(line string) error {
 				_, err := pipeWriter.Write([]byte(line))
 				return err
 			})
-			_ = upstreamBody.Close()
+			closeUpstream()
+			if outcome.Error.IsToolSchemaRejection() {
+				_ = pipeWriter.CloseWithError(traeToolSchemaRejection(outcome.Usage))
+				return
+			}
 			if outcome.Error != nil {
 				s.handleTraeUpstreamStreamError(ctx, c, account, outcome.Error)
 			}
 			_ = pipeWriter.Close()
 		}()
-		resp.Body = &traeStreamBody{reader: pipeReader, closer: pipeReader}
+		resp.Body = &traeStreamBody{reader: pipeReader, closeUpstream: closeUpstream}
 		resp.Header.Set("Content-Type", "text/event-stream")
 		resp.Header.Del("Content-Length")
+		resp.ContentLength = -1
 		return nil
 	}
 
-	response, upstreamErr, _ := trae.Aggregate(resp.Body, chatID, model)
+	response, upstreamErr, usage := trae.Aggregate(resp.Body, chatID, model)
+	if upstreamErr != nil && upstreamErr.Cause != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if upstreamErr.IsToolSchemaRejection() {
+		return traeToolSchemaRejection(usage)
+	}
 	_ = resp.Body.Close()
 	if upstreamErr != nil {
 		// 非流式失败的账号级处置与 ops 记录走同一条流内错误通道（此前只把
 		// 状态写回 resp，账号状态与错误看板都不会更新——exactly 线上"积分耗尽
 		// 后继续被调度"的时间窗）。
 		s.handleTraeUpstreamStreamError(ctx, c, account, upstreamErr)
-		status := classifyTraeUpstreamFailure(upstreamErr.Code, upstreamErr.Message)
+		status := http.StatusBadGateway
+		if upstreamErr.Cause == nil {
+			status = classifyTraeUpstreamFailure(upstreamErr.Code, upstreamErr.Message)
+		}
 		errBody, _ := json.Marshal(trae.ErrorBody(strconv.FormatInt(upstreamErr.Code, 10), upstreamErr.Message))
 		resp.StatusCode = status
 		resp.Status = fmt.Sprintf("%d %s", status, http.StatusText(status))
@@ -187,6 +209,28 @@ func (s *OpenAIGatewayService) wrapTraeChatResponse(ctx context.Context, c *gin.
 	return nil
 }
 
+func traeToolSchemaRejection(usage trae.TokenUsage) *CCPlatformError {
+	err := &CCPlatformError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "trae_upstream_4027",
+		Message: "Tool function parameters must be a JSON Schema of type object.", RequestScoped: true}
+	if usage.IsMeaningful() {
+		wire, _ := json.Marshal(map[string]any{"usage": usage.ToOpenAI()})
+		err.usage = extractCCStreamUsage(string(wire))
+	}
+	return err
+}
+
+func traeToolSchemaRejectionFromHTTP(body []byte) *CCPlatformError {
+	if !gjson.ValidBytes(body) {
+		return nil
+	}
+	for _, path := range []string{"code", "error.code"} {
+		if gjson.GetBytes(body, path).String() == "4027" {
+			return traeToolSchemaRejection(trae.TokenUsage{})
+		}
+	}
+	return nil
+}
+
 // classifyTraeUpstreamFailure 把 trae 上游错误（流内 error 事件的业务码或
 // HTTP 状态）映射为等价的 HTTP 状态码：
 //
@@ -196,6 +240,9 @@ func (s *OpenAIGatewayService) wrapTraeChatResponse(ctx context.Context, c *gin.
 //	4001 / 4023 参数与模型名    → 400（客户端错误，透传不换号）
 //	其余                        → 502（failover）
 func classifyTraeUpstreamFailure(code int64, message string) int {
+	if code == trae.ToolSchemaErrorCode {
+		return http.StatusBadRequest
+	}
 	msg := strings.ToLower(message)
 	switch {
 	case code == 401 || strings.Contains(msg, "unauthorized") || strings.Contains(msg, "token expired"):
@@ -270,10 +317,13 @@ func isTraeNoCreditFailure(message string) bool {
 //	401 / token 失效 → status=error（jwt 已不可自愈，需重新授权）。
 //	其余            → 仅记录，交由观测（与改造前一致）。
 func (s *OpenAIGatewayService) handleTraeUpstreamStreamError(ctx context.Context, c *gin.Context, account *Account, upstreamErr *trae.UpstreamError) {
-	if upstreamErr == nil {
+	if upstreamErr == nil || upstreamErr.IsToolSchemaRejection() || errors.Is(upstreamErr, context.Canceled) || errors.Is(upstreamErr, context.DeadlineExceeded) {
 		return
 	}
-	status := classifyTraeUpstreamFailure(upstreamErr.Code, upstreamErr.Message)
+	status := http.StatusBadGateway
+	if upstreamErr.Cause == nil {
+		status = classifyTraeUpstreamFailure(upstreamErr.Code, upstreamErr.Message)
+	}
 	logger.L().Warn("trae chat stream reported upstream error",
 		zap.Int64("account_id", account.ID),
 		zap.Int64("upstream_code", upstreamErr.Code),
@@ -284,7 +334,7 @@ func (s *OpenAIGatewayService) handleTraeUpstreamStreamError(ctx context.Context
 	//（改造前该路径零记录，线上表现为「失败的请求在看板上根本不存在」）。
 	markTraeStreamErrorForOps(c, account, upstreamErr, status)
 
-	if s.accountRepo == nil {
+	if s.accountRepo == nil || upstreamErr.Cause != nil {
 		return
 	}
 	actionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -329,7 +379,7 @@ func markTraeStreamErrorForOps(c *gin.Context, account *Account, upstreamErr *tr
 	code := strconv.FormatInt(upstreamErr.Code, 10)
 	errType := "upstream_error"
 	switch {
-	case isTraeNoCreditFailure(upstreamErr.Message):
+	case upstreamErr.Cause == nil && isTraeNoCreditFailure(upstreamErr.Message):
 		errType = "insufficient_quota"
 	case status == http.StatusUnauthorized:
 		errType = "authentication_error"

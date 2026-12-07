@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/trae"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 )
 
@@ -50,6 +51,10 @@ type tokenRefreshRegistration struct {
 type GrokOAuthRefreshMutationRepository interface {
 	SetGrokOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error)
 	SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, until time.Time, reason string) (bool, error)
+}
+
+type TraeOAuthRefreshMutationRepository interface {
+	SetTraeOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error)
 }
 
 // TokenRefreshService OAuth token自动刷新服务
@@ -180,7 +185,7 @@ func (s *TokenRefreshService) SetWorkbuddyOAuthService(workbuddyOAuthService *Wo
 	if s == nil || workbuddyOAuthService == nil {
 		return
 	}
-	refresher := NewWorkbuddyTokenRefresher(workbuddyOAuthService)
+	refresher := workbuddyOAuthService.refresher
 	s.registrations = append(s.registrations, tokenRefreshRegistration{
 		platform:  PlatformWorkbuddy,
 		refresher: refresher,
@@ -870,6 +875,10 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 ) error {
 	var lastErr error
 	maxRetries := s.maxRetries()
+	workbuddyRefresh := account.Platform == PlatformWorkbuddy
+	if workbuddyRefresh && (s.refreshAPI == nil || executor == nil) {
+		return &providerConfigurationRefreshError{err: errors.New("WorkBuddy OAuth refresh coordinator is unavailable")}
+	}
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -894,6 +903,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		attemptCtx, cancelAttempt := context.WithTimeout(ctx, s.attemptTimeout())
 		var newCredentials map[string]any
 		var err error
+		var attemptedTrae *Account
 		shortCircuit := false
 		credentialsPersisted := false
 
@@ -909,6 +919,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			result, refreshErr := s.refreshAPI.RefreshIfNeeded(attemptCtx, account, actualExecutor, refreshWindow)
 			if result != nil && result.Account != nil {
 				account = result.Account
+				attemptedTrae = result.Account
 			}
 			if refreshErr != nil {
 				err = refreshErr
@@ -960,6 +971,16 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		attemptTimedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		cancelAttempt()
 		releaseAttempt()
+		if workbuddyRefresh {
+			// WorkBuddy rotations are already persisted and synchronized inside the
+			// shared coordinator. Never re-run a refresh here after an ambiguous
+			// failure or mutate account status for a transport/lease/DB error.
+			return err
+		}
+		var traeRevoked *trae.RefreshTokenRevokedError
+		if account.Platform == PlatformTrae && errors.As(err, &traeRevoked) {
+			return s.markTraeRefreshRevoked(ctx, attemptedTrae, err)
+		}
 		persistedAfterAttemptDeadline := attemptTimedOut && credentialsPersisted && err == nil
 		if attemptTimedOut && !shortCircuit && !persistedAfterAttemptDeadline && !isProviderScopedTerminalRefreshError(err) {
 			cause := err
@@ -1026,7 +1047,8 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		}
 
 		// 不可重试错误（invalid_grant/invalid_client 等）直接标记 error 状态并返回
-		if isNonRetryableRefreshError(err) {
+		// Trae revocation is typed; free-form proxy/device response text is not proof.
+		if account.Platform != PlatformTrae && isNonRetryableRefreshError(err) {
 			errorMsg := "Token refresh failed (non-retryable): " + logredact.RedactText(err.Error())
 			isGrokOAuth := account.IsGrokOAuth()
 			if !isGrokOAuth {
@@ -1197,6 +1219,33 @@ func (s *TokenRefreshService) retryBackoff(accountID int64, attempt int) time.Du
 	jitterPercent := int64(75) + (accountID+int64(attempt*17))%51
 	backoff := base * time.Duration(jitterPercent) / 100
 	return min(backoff, maxTokenRefreshRetryBackoff)
+}
+
+func (s *TokenRefreshService) markTraeRefreshRevoked(parent context.Context, attempted *Account, refreshErr error) error {
+	if attempted == nil || attempted.Platform != PlatformTrae || attempted.Type != AccountTypeOAuth || !attempted.IsActive() {
+		return errRefreshSkipped
+	}
+	repo, ok := s.accountRepo.(TraeOAuthRefreshMutationRepository)
+	if !ok {
+		return &providerConfigurationRefreshError{err: errors.New("Trae OAuth conditional refresh mutation repository is unavailable")}
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), defaultTokenRefreshCleanupTimeout)
+	defer cancel()
+	applied, err := repo.SetTraeOAuthRefreshErrorIfCredentialsUnchanged(ctx, attempted.ID, attempted.Credentials, attempted.ProxyID, "Trae refresh token revoked; reauthorization required")
+	if err != nil {
+		return &providerCycleContainmentRefreshError{err: fmt.Errorf("persist Trae refresh revocation: %w", err)}
+	}
+	if !applied {
+		return errRefreshSkipped
+	}
+	cacheInvalidationFailed := s.cacheInvalidator == nil
+	if s.cacheInvalidator != nil {
+		if err := s.cacheInvalidator.InvalidateToken(ctx, attempted); err != nil {
+			cacheInvalidationFailed = true
+			slog.Warn("token_refresh.trae_cache_invalidation_failed", "account_id", attempted.ID, "error", logredact.RedactText(err.Error()))
+		}
+	}
+	return &accountPermanentRefreshError{err: refreshErr, persistentlyBlocked: true, cacheInvalidationFailed: cacheInvalidationFailed}
 }
 
 // postRefreshActions 刷新成功后的后续动作（清除错误状态、缓存失效、调度器同步等）

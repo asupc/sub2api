@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/trae"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1241,6 +1242,67 @@ func TestTokenRefreshService_PersistedSuccessCrossingAttemptDeadlineStaysSuccess
 	require.False(t, state.isTripped(), "a durable success must not count toward the provider breaker")
 	require.Equal(t, "provider-refresh", repo.accountsByID[account.ID].GetGrokRefreshToken())
 	require.Equal(t, 1, scheduler.setAccountCalls)
+}
+
+type traeRefreshMutationRepo struct {
+	*tokenRefreshAccountRepo
+	revokeCalls int
+}
+
+func (r *traeRefreshMutationRepo) SetTraeOAuthRefreshErrorIfCredentialsUnchanged(_ context.Context, id int64, expected map[string]any, proxyID *int64, reason string) (bool, error) {
+	r.revokeCalls++
+	current := r.accountsByID[id]
+	if !current.IsActive() || !reflect.DeepEqual(current.Credentials, expected) || !reflect.DeepEqual(current.ProxyID, proxyID) {
+		return false, nil
+	}
+	current.Status, current.ErrorMessage, current.Schedulable = StatusError, reason, false
+	return true, nil
+}
+
+func TestTokenRefreshService_TraeRevocationUsesActualAttemptSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mutate     func(*Account)
+		device     bool
+		wantMarked bool
+	}{
+		{name: "match", wantMarked: true},
+		{name: "reauthorized during refresh", mutate: func(a *Account) { a.Credentials = map[string]any{"refresh_token": "newer"} }},
+		{name: "proxy changed during refresh", mutate: func(a *Account) { id := int64(51); a.ProxyID = &id }},
+		{name: "device error is not revocation", device: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxyID := int64(41)
+			current := &Account{ID: 25, Platform: PlatformTrae, Type: AccountTypeOAuth, Status: StatusActive, ProxyID: &proxyID,
+				Credentials: map[string]any{"refresh_token": "used"}}
+			trigger := *current
+			trigger.Credentials = map[string]any{"refresh_token": "stale-trigger"}
+			repo := &traeRefreshMutationRepo{tokenRefreshAccountRepo: &tokenRefreshAccountRepo{snapshotReads: true}}
+			repo.accountsByID = map[int64]*Account{current.ID: current}
+			svc := &TokenRefreshService{accountRepo: repo, refreshAPI: NewOAuthRefreshAPI(repo, nil), cfg: &config.TokenRefreshConfig{MaxRetries: 2}}
+			var providerErr error = &trae.RefreshTokenRevokedError{}
+			if tc.device {
+				providerErr = errors.New("device mismatch (20405) with upstream text invalid_grant")
+			}
+			executor := &refreshAPIExecutorStub{needsRefresh: true, err: providerErr, onRefresh: func() {
+				if tc.mutate != nil {
+					tc.mutate(current)
+				}
+			}}
+			err := svc.refreshWithRetry(context.Background(), &trigger, executor, executor, time.Hour)
+			require.Error(t, err)
+			require.Equal(t, tc.wantMarked, current.Status == StatusError)
+			require.Zero(t, repo.setErrorCalls, "Trae revocation must never use unconditional SetError")
+			if tc.device {
+				require.Zero(t, repo.revokeCalls)
+				require.Equal(t, 2, executor.refreshCalls)
+			} else {
+				require.Equal(t, 1, repo.revokeCalls)
+				require.Equal(t, 1, executor.refreshCalls)
+				require.Zero(t, repo.setTempUnschedCalls)
+			}
+		})
+	}
 }
 
 func TestTokenRefreshService_OpenAIRotationSurvivesAttemptDeadline(t *testing.T) {

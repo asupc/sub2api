@@ -27,130 +27,86 @@ package workbuddy
 
 import "strings"
 
-// CleanupOrphanToolCalls 剔除无法配对的 tool_call 与 tool 结果，并否决 function.name
-// 为空（含纯空白）的脏调用。语义与上游 cleanupOrphanToolCalls 一致：
-//
-//   - 收集全线 role:tool 消息的 tool_call_id（结果集）与 assistant.tool_calls[].id（调用集）；
-//   - 一批 assistant.tool_calls 按 keepCalls 对称裁剪：只留有结果配对且 name 非空的调用
-//     （部分保留不会留下无结果的 tool_call），过滤后为空才删掉整个 tool_calls 键；
-//   - role:tool 只在对应 tool_call 被保留时才保留，否则删除整条消息；
-//   - 无任何工具流量 → 原 slice 原样返回，changed=false（零分配零改动）。
-//
-// 这是「让请求通过」的安全网：只要存在合法配对就整段保留这些字段，绝不吞掉正确配对。
-// 返回清理后的 slice（无改动时等于原 slice，勿依赖其是否新分配）及是否发生删除。
-//
-// 注意：只按 id 对称删除、不重排——上游对「声明 tool_calls 的 assistant 之后必须紧跟
-// 自己的结果」有 11148 硬校验，而拆条/插队的报文整形（merge/repack）在本包暂无实现。
+// CleanupOrphanToolCalls 在倒置修复与归批后，按最近的 assistant 批次对称裁剪没有配对
+// 的调用和结果，并移除显式空白 function.name 的调用。每次调用只保留第一条结果；
+// 后续批次复用 call_0 不影响本批。没有修改时返回原 slice。
 func CleanupOrphanToolCalls(messages []any) ([]any, bool) {
-	if len(messages) == 0 {
-		return messages, false
+	type callKey struct {
+		batch int
+		id    string
 	}
-	callIDs := map[string]bool{}
-	resultIDs := map[string]bool{}
-	nameBadIDs := map[string]bool{}
+	// 按批次记第一条结果的位置。索引 +1 区分尚无结果和位于开头的消息。
+	results := make(map[callKey]int)
+	batch := -1
 	hasTraffic := false
-	for _, m := range messages {
-		msg, ok := m.(map[string]any)
+	for i, raw := range messages {
+		msg, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
 		switch msg["role"] {
-		case "tool":
-			if id, ok := msg["tool_call_id"].(string); ok && id != "" {
-				resultIDs[id] = true
-				hasTraffic = true
-			}
 		case "assistant":
-			if tcs, ok := msg["tool_calls"].([]any); ok {
-				for _, tci := range tcs {
-					tc, ok := tci.(map[string]any)
-					if !ok {
-						continue
-					}
-					if id, ok := tc["id"].(string); ok && id != "" {
-						callIDs[id] = true
-						if toolCallNameEmpty(tc) {
-							nameBadIDs[id] = true
-						}
-						hasTraffic = true
-					}
-				}
+			batch = i
+			if !hasTraffic {
+				hasTraffic = len(declaredToolCallIDs(msg)) != 0
+			}
+		case "tool":
+			id, _ := msg["tool_call_id"].(string)
+			if id == "" {
+				continue
+			}
+			hasTraffic = true
+			key := callKey{batch, id}
+			if results[key] == 0 {
+				results[key] = i + 1
 			}
 		}
 	}
 	if !hasTraffic {
 		return messages, false
 	}
-	// keepCalls：调用 id 是否双侧齐全（调用存在且结果存在）。重复 id 与乱序均按集合处理。
-	//
-	// 追加否决条件：function.name 为空（含纯空白）的调用一律不保留。上游对这类
-	// 条目直接判 11133 model_param_invalid，且带不带配对结果都会拒——带结果的脏条目
-	// 原本会命中 keepCalls 原样出站，正是线上 503 的成因。删除动作完全复用两侧对称裁剪。
-	keepCalls := map[string]bool{}
-	for id := range callIDs {
-		if nameBadIDs[id] {
-			continue
-		}
-		if resultIDs[id] {
-			keepCalls[id] = true
-		}
-	}
+
+	keepResults := make(map[int]bool, len(results))
 	changed := false
-	// 1) assistant.tool_calls：按 keepCalls 对称裁剪——只留有结果的调用，过滤后为空则删键。
-	//
-	// 「批内每个 id 都齐才整批保留，否则删掉整个 tool_calls 键」会留下无主结果：
-	// 批 [c1,c2] 只回了 c1 时，调用侧整批被删，而 tool{c1} 仍按 id 命中 keepCalls
-	// 得以保留 —— 出站载荷于是变成「无 tool_calls 的 assistant + 孤儿 tool」，
-	// 上游判 11148 并顶死整条会话。两侧共用同一份 keepCalls 按 id 对称裁剪，
-	// 任何输入都不会再产生半截配对。
-	for _, m := range messages {
-		msg, ok := m.(map[string]any)
-		if !ok {
+	for i, raw := range messages {
+		msg, ok := raw.(map[string]any)
+		if !ok || msg["role"] != "assistant" {
 			continue
 		}
-		if role, _ := msg["role"].(string); role != "assistant" {
+		calls, _ := msg["tool_calls"].([]any)
+		if len(calls) == 0 {
 			continue
 		}
-		tcs, ok := msg["tool_calls"].([]any)
-		if !ok || len(tcs) == 0 {
-			continue
-		}
-		keptCalls := make([]any, 0, len(tcs))
-		for _, tci := range tcs {
-			tc, ok := tci.(map[string]any)
-			if !ok {
+		kept := make([]any, 0, len(calls))
+		for _, rawCall := range calls {
+			call, ok := rawCall.(map[string]any)
+			if !ok || toolCallNameEmpty(call) {
 				continue
 			}
-			if id, _ := tc["id"].(string); keepCalls[id] {
-				keptCalls = append(keptCalls, tc)
+			id, _ := call["id"].(string)
+			if result := results[callKey{i, id}]; result != 0 && !keepResults[result] {
+				keepResults[result] = true
+				kept = append(kept, call)
 			}
 		}
-		if len(keptCalls) == len(tcs) {
-			continue // 整批齐全：零改动
+		if len(kept) == len(calls) {
+			continue
 		}
 		changed = true
-		if len(keptCalls) == 0 {
+		if len(kept) == 0 {
 			delete(msg, "tool_calls")
-			continue
+		} else {
+			msg["tool_calls"] = kept
 		}
-		msg["tool_calls"] = keptCalls
 	}
-	// 2) role:tool 结果：只有对应 tool_call 被保留才保留；孤儿结果整条删除。
+
 	kept := make([]any, 0, len(messages))
-	for _, m := range messages {
-		msg, ok := m.(map[string]any)
-		if !ok {
-			kept = append(kept, m)
+	for i, raw := range messages {
+		if msg, ok := raw.(map[string]any); ok && msg["role"] == "tool" && !keepResults[i+1] {
+			changed = true
 			continue
 		}
-		if role, _ := msg["role"].(string); role == "tool" {
-			id, _ := msg["tool_call_id"].(string)
-			if !keepCalls[id] {
-				changed = true
-				continue
-			}
-		}
-		kept = append(kept, m)
+		kept = append(kept, raw)
 	}
 	if !changed {
 		return messages, false
@@ -184,33 +140,64 @@ func reorderEarlyToolResults(messages []any) ([]any, bool) {
 	if len(decls) == 0 {
 		return messages, false
 	}
-	open := map[string]int{} // id → 已声明未应答次数；早到结果先扣，可暂为负
-	group := map[int][]any{} // 声明下标 → 归它的早到结果（原相对顺序）
+	type earlyBatch struct {
+		ids     map[string]bool
+		results []any
+	}
+	open := map[string]bool{} // 尚未得到结果的已声明调用
+	answered := map[string]bool{}
+	group := map[int]*earlyBatch{} // 声明下标 → 归它的早到结果（原相对顺序）
 	early := make([]bool, len(messages))
 	anyEarly := false
 	for i, raw := range messages {
-		for _, id := range declaredToolCallIDs(raw) {
-			open[id]++
-		}
 		m, ok := raw.(map[string]any)
-		if !ok || m["role"] != "tool" {
+		if !ok {
 			continue
 		}
-		id, _ := m["tool_call_id"].(string)
-		if id == "" {
-			continue
-		}
-		if open[id] > 0 {
-			open[id]-- // 顺序本来正确：原地配对，零改动
-			continue
-		}
-		for _, j := range decls[id] {
-			if j > i {
-				early[i] = true
-				anyEarly = true
-				group[j] = append(group[j], raw)
-				open[id]--
-				break
+		switch m["role"] {
+		case "user":
+			// 真正的新用户轮次后，允许同 ID 的下一轮结果先于声明出现。
+			clear(answered)
+		case "assistant":
+			batch := group[i]
+			for _, id := range declaredToolCallIDs(m) {
+				if batch != nil && batch.ids[id] {
+					delete(open, id)
+					answered[id] = true
+				} else {
+					open[id] = true
+					delete(answered, id)
+				}
+			}
+		case "tool":
+			id, _ := m["tool_call_id"].(string)
+			if id == "" {
+				continue
+			}
+			if open[id] {
+				delete(open, id) // 顺序本来正确：原地配对，零改动
+				answered[id] = true
+				continue
+			}
+			if answered[id] {
+				continue // 本轮重复结果留给清理，不挪给下一个复用 ID 的调用。
+			}
+			for _, j := range decls[id] {
+				if j > i {
+					early[i] = true
+					anyEarly = true
+					batch := group[j]
+					if batch == nil {
+						batch = &earlyBatch{ids: make(map[string]bool)}
+						group[j] = batch
+					}
+					if !batch.ids[id] {
+						batch.ids[id] = true
+						batch.results = append(batch.results, raw)
+					}
+					answered[id] = true
+					break
+				}
 			}
 		}
 	}
@@ -219,32 +206,16 @@ func reorderEarlyToolResults(messages []any) ([]any, bool) {
 	}
 
 	out := make([]any, 0, len(messages))
-	var pending []any
-	flush := func() {
-		if len(pending) == 0 {
-			return
-		}
-		out = append(out, pending...)
-		pending = nil
-	}
 	for i, raw := range messages {
 		if early[i] {
 			continue // 早到的结果不在此处落地
 		}
-		role := ""
-		if m, ok := raw.(map[string]any); ok {
-			role, _ = m["role"].(string)
-		}
-		// 结果区结束（来了一条非 tool 消息）：先把上一批待补的结果补上。
-		if len(pending) > 0 && role != "tool" {
-			flush()
-		}
 		out = append(out, raw)
-		if g, ok := group[i]; ok {
-			pending = g
+		// 早到的结果在原历史里先出现，后续去重必须优先保留它。
+		if batch := group[i]; batch != nil {
+			out = append(out, batch.results...)
 		}
 	}
-	flush()
 	return out, true
 }
 
@@ -322,12 +293,11 @@ func mergeReasoningContent(dst, src map[string]any) {
 // （tool_call_sequence_broken）并报废会话（重试永远重放同一份历史，换号无用）。
 // 合并声明即可恢复上游接受的形态。条件严格、不发明语义：
 //   - 必须相邻；
-//   - 后条 content 必须为空（nil/""/[]）；
-//   - 前条必须是带 tool_calls 的 assistant。
+//   - 前条必须是带 tool_calls 的 assistant；有明确收尾或重复调用 ID 时不并批；
+//   - 后条也带调用时，空正文照旧合并，非空正文仅在两侧内容可无损拼接时合并。
 //
-// 第二种形态：纯字符串 content 的 assistant 折进前面无 content 的 tool_calls
-// assistant（同一批次的另一种拆分顺序）。两种形态都保留 reasoning_content
-// （DeepSeek 多轮思考要求回传）。
+// 纯字符串 content 的 assistant 仍可折进前面无 content 的 tool_calls assistant。
+// 所有形态都保留 reasoning_content（DeepSeek 多轮思考要求回传）。
 func MergeAdjacentToolCalls(messages []any) ([]any, bool) {
 	if len(messages) < 2 {
 		return messages, false
@@ -355,8 +325,35 @@ func MergeAdjacentToolCalls(messages []any) ([]any, bool) {
 		}
 		prevCalls, prevHasCalls := prev["tool_calls"].([]any)
 		tcs, hasCalls := msg["tool_calls"].([]any)
-		// 形态 1：本条声明 tool_calls 且 content 为空 → 并进前条。
-		if hasCalls && len(tcs) > 0 && prevHasCalls && len(prevCalls) > 0 && emptyMessageContent(msg["content"]) {
+		prevPhase, _ := prev["phase"].(string)
+		phase, _ := msg["phase"].(string)
+		if strings.EqualFold(strings.TrimSpace(prevPhase), "final_answer") || strings.EqualFold(strings.TrimSpace(phase), "final_answer") {
+			out = append(out, m)
+			continue
+		}
+		if hasCalls && len(tcs) > 0 && prevHasCalls && len(prevCalls) > 0 && !toolBatchesShareID(prev, msg) {
+			prevContent, nextContent := prev["content"], msg["content"]
+			prevText, prevIsText := prevContent.(string)
+			nextText, nextIsText := nextContent.(string)
+			prevParts, prevIsParts := prevContent.([]any)
+			nextParts, nextIsParts := nextContent.([]any)
+			switch {
+			case emptyMessageContent(nextContent):
+				// 前条内容不变，包括非空结构化 parts。
+			case emptyMessageContent(prevContent):
+				prev["content"] = nextContent
+			case prevIsText && nextIsText:
+				prev["content"] = prevText + nextText
+			case prevIsParts && nextIsParts:
+				prev["content"] = append(append([]any{}, prevParts...), nextParts...)
+			case prevIsText && nextIsParts:
+				prev["content"] = append([]any{map[string]any{"type": "text", "text": prevText}}, nextParts...)
+			case prevIsParts && nextIsText:
+				prev["content"] = append(append([]any{}, prevParts...), map[string]any{"type": "text", "text": nextText})
+			default:
+				out = append(out, m)
+				continue
+			}
 			prev["tool_calls"] = append(append([]any{}, prevCalls...), tcs...)
 			mergeReasoningContent(prev, msg)
 			changed = true
@@ -378,6 +375,19 @@ func MergeAdjacentToolCalls(messages []any) ([]any, bool) {
 		return messages, false
 	}
 	return out, true
+}
+
+func toolBatchesShareID(a, b map[string]any) bool {
+	ids := make(map[string]bool)
+	for _, id := range declaredToolCallIDs(a) {
+		ids[id] = true
+	}
+	for _, id := range declaredToolCallIDs(b) {
+		if ids[id] {
+			return true
+		}
+	}
+	return false
 }
 
 // RepackToolResultBlocks 保证 tool_calls 批次与其结果相邻。
@@ -437,11 +447,13 @@ func RepackToolResultBlocks(messages []any) ([]any, bool) {
 			switch {
 			case role == "tool":
 				id, _ := mm["tool_call_id"].(string)
-				if !want[id] {
-					// 不属于本批的结果：批次在此截断，交外层循环正常处理。
-					break inner
+				if want[id] {
+					results = append(results, mm)
+					changed = changed || len(between) > 0
+				} else {
+					// 无关结果不遮挡本批的后续结果；归批后再清理。
+					between = append(between, mm)
 				}
-				results = append(results, mm)
 				i++
 			case role == "assistant":
 				// 任何 assistant 消息都结束本批。
@@ -451,15 +463,8 @@ func RepackToolResultBlocks(messages []any) ([]any, bool) {
 				i++
 			}
 		}
-		if len(results) > 0 {
-			out = append(out, results...)
-			out = append(out, between...)
-			if len(between) > 0 {
-				changed = true
-			}
-		} else {
-			out = append(out, between...)
-		}
+		out = append(out, results...)
+		out = append(out, between...)
 	}
 	if !changed {
 		return messages, false

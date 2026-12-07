@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/workbuddy"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/sjson"
@@ -429,15 +430,18 @@ func workbuddyUsageFromChat(u apicompat.ChatUsage) OpenAIUsage {
 // buffer 处理器无需平台特判。usage 已含在聚合 JSON（PrepareChatBody 注入的
 // include_usage 让末帧携带 usage），调用方按非流式体提取即可。
 func (s *OpenAIGatewayService) wrapWorkbuddyChatResponse(resp *http.Response, stream bool, model string) error {
-	if stream || resp == nil || resp.Body == nil {
+	if stream || resp == nil || resp.Body == nil || resp.StatusCode >= 400 {
 		return nil
 	}
 	agg := newWorkbuddyChunkAggregator(model)
-	scan := s.scanCCStream(nil, resp, "openai chat workbuddy aggregate", resp.Header.Get("x-request-id"), time.Now(), agg.Observe)
+	scan := s.scanCCStream(nil, resp, "openai chat workbuddy aggregate", resp.Header.Get("x-request-id"), time.Now(), true, nil, agg.Observe)
 	if scan.Err != nil {
 		return fmt.Errorf("workbuddy aggregate stream read: %w", scan.Err)
 	}
-	if !scan.SawDone {
+	if !scan.Terminal.Terminated() {
+		return ErrOpenAIUpstreamStreamTruncated
+	}
+	if !scan.Terminal.sawDone {
 		logCCStreamMissingDoneSentinel("openai chat workbuddy aggregate", resp.Header.Get("x-request-id"))
 	}
 	raw, err := json.Marshal(agg.Finish())
@@ -657,9 +661,12 @@ func (s *OpenAIGatewayService) applyWorkbuddyUpstreamErrorKind(
 				"account_id", account.ID, "message", upstreamMsg)
 			return true, nil
 		}
-		// 401/403 token 失效：触发一次强制 refresh；刷新失败由刷新侧置 error。
+		// 401/403 token 失效：仅对实际发送了账号凭据的请求触发强刷。
 		// 本次仍换号（新 token 下次请求生效）。
-		s.triggerWorkbuddyRequestPathRefresh(ctx, account)
+		if resp.Request != nil {
+			attempt, _ := resp.Request.Context().Value(workbuddyRefreshAttemptKey{}).(*Account)
+			s.triggerWorkbuddyRequestPathRefresh(ctx, attempt)
+		}
 		appendFailover("auth_retry")
 		return true, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, false, false)
 
@@ -749,27 +756,46 @@ func bumpWorkbuddySessionStrikes(ctx context.Context, repo AccountRepository, ac
 	return current
 }
 
-// triggerWorkbuddyRequestPathRefresh 异步触发一次强制 token 刷新（401/403 路径）。
-// 刷新失败时把账号置 error（token 已不可自愈，需人工重登）。
-func (s *OpenAIGatewayService) triggerWorkbuddyRequestPathRefresh(ctx context.Context, account *Account) {
+type workbuddyRefreshAttemptKey struct{}
+
+// Bind only the account whose stored bearer and configured proxy were used by
+// this request; operator Authorization overrides must not trigger a rotation.
+func workbuddyRefreshAttemptSnapshot(account *Account, authorization, proxyURL string) *Account {
+	if account == nil || account.Platform != PlatformWorkbuddy || account.Type != AccountTypeOAuth ||
+		(account.ProxyID == nil && proxyURL != "") ||
+		(account.ProxyID != nil && (account.Proxy == nil || account.Proxy.ID != *account.ProxyID || proxyURL != account.Proxy.URL())) {
+		return nil
+	}
+	access := strings.TrimSpace(account.GetCredential("access_token"))
+	if access == "" || authorization != "Bearer "+access {
+		return nil
+	}
+	return snapshotOAuthRefreshAccount(account)
+}
+
+func bindWorkbuddyRefreshAttempt(resp *http.Response, originalRequest *http.Request, snapshot *Account) {
+	if resp.Request != nil && resp.Request.Header.Get("Authorization") != originalRequest.Header.Get("Authorization") {
+		return // A redirect may have stripped the account bearer.
+	}
+	request := resp.Request
+	if request == nil {
+		request = originalRequest
+	}
+	resp.Request = request.WithContext(context.WithValue(request.Context(), workbuddyRefreshAttemptKey{}, snapshot))
+}
+
+// triggerWorkbuddyRequestPathRefresh uses the shared, conditional refresh path.
+func (s *OpenAIGatewayService) triggerWorkbuddyRequestPathRefresh(ctx context.Context, attempt *Account) {
 	svc := workbuddyRequestPathRefresher.Load()
-	if svc == nil {
+	if svc == nil || attempt == nil {
 		return
 	}
-	accountID := account.ID
 	go func() {
 		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if _, err := (*svc).refreshAccountCredentials(refreshCtx, account); err != nil {
-			slog.Warn("workbuddy request-path refresh failed", "account_id", accountID, "error", err)
-			if s.accountRepo != nil {
-				if setErr := s.accountRepo.SetError(refreshCtx, accountID, "wb_token_refresh_failed: "+err.Error()); setErr != nil {
-					slog.Warn("workbuddy set token-refresh error failed", "account_id", accountID, "error", setErr)
-				}
-			}
-			return
+		if _, err := svc.RefreshAccountToken(withOAuthRefreshRequestPath(refreshCtx), attempt); err != nil {
+			slog.Warn("workbuddy request-path refresh failed", "account_id", attempt.ID, "reason", infraerrors.Reason(err))
 		}
-		slog.Info("workbuddy request-path refresh ok", "account_id", accountID)
 	}()
 }
 

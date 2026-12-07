@@ -4,6 +4,7 @@ package qoder
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -117,6 +118,71 @@ func TestInnerSSEUnwrap(t *testing.T) {
 	}
 	if usage.Get() == nil || usage.Get()["total_tokens"] != float64(5) {
 		t.Fatalf("usage: %v", usage.Get())
+	}
+}
+
+func TestQoderEmptyStreamAndValidNonTextChunks(t *testing.T) {
+	done := "data: {\"body\":\"[DONE]\"}\n\n"
+	metadata := string(envFrame(t, map[string]any{"id": "meta", "object": "chat.completion.chunk", "choices": []any{map[string]any{"delta": map[string]any{"role": "assistant"}}}}))
+	for _, input := range []string{"", "data: [DONE]", done, ": ping\n\nevent:finish{\"totalTime\":1}\ndata: {bad}\n" + metadata + done} {
+		frames, err := collectFrames(t, NewChatStream(strings.NewReader(input), ChatStreamOptions{}))
+		if !errors.Is(err, ErrEmptyUpstreamStream) || len(frames) != 0 {
+			t.Fatalf("expected explicit empty stream and no success frame, got frames=%q err=%v", frames, err)
+		}
+		if agg, err := AggregateStream(strings.NewReader(input), "m", nil, nil); !errors.Is(err, ErrEmptyUpstreamStream) || agg != nil {
+			t.Fatalf("aggregate=%+v err=%v", agg, err)
+		}
+	}
+	for _, inner := range []map[string]any{
+		{"choices": []any{map[string]any{"delta": map[string]any{"reasoning_content": "thinking"}}}},
+		{"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{map[string]any{"index": 0, "id": "call_1", "function": map[string]any{"name": "t", "arguments": "{}"}}}}}}},
+		{"choices": []any{map[string]any{"delta": map[string]any{}, "finish_reason": "stop"}}, "usage": map[string]any{"total_tokens": 0}},
+		{"choices": []any{}, "usage": map[string]any{"total_tokens": 0}},
+	} {
+		input := string(envFrame(t, inner)) + done
+		frames, err := collectFrames(t, NewInnerSSE(strings.NewReader(input), nil))
+		if err != nil || len(frames) != 1 {
+			t.Fatalf("valid non-text chunk: frames=%q err=%v", frames, err)
+		}
+	}
+}
+
+func TestQoderStructuredModelRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   int
+	}{
+		{"http404", 404, `{"error":{"type":"provider_error","message":"Cannot find model"}}`, 404},
+		{"http400", 400, `{"code":"provider_error","message":"Cannot find model"}`, 400},
+		{"legacy direct HTTP", 500, `{"error":{"type":"provider_error","message":"Cannot find model"}}`, 0},
+		{"inner envelope", 200, `{"error":{"code":"provider_error","message":"Cannot find model"}}`, 400},
+		{"inner explicit 404", 200, `{"error":{"type":"provider_error","message":"Cannot find model","code":404}}`, 404},
+		{"generic", 400, `{"error":{"type":"provider_error","message":"Error in upstream response"}}`, 0},
+		{"substring", 400, `{"error":{"type":"provider_error","message":"Cannot find model private-name"}}`, 0},
+		{"unrelated fields", 400, `{"type":"provider_error","error":{"message":"Cannot find model"}}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DetectModelRejection(tc.status, []byte(tc.body))
+			if got == nil && tc.want != 0 || got != nil && got.Status != tc.want {
+				t.Fatalf("rejection = %+v; want status %d", got, tc.want)
+			}
+		})
+	}
+	// Important fields follow the legacy detail clipping boundary; no raw details
+	// may escape the typed rejection classifier.
+	input := "data: " + mustJSON(t, map[string]any{"statusCodeValue": "404", "body": `{"extra":"` + strings.Repeat("a", 500) + `","error":{"type":"provider_error","message":"Cannot find model"}}`}) + "\n\n"
+	_, err := NewInnerSSE(strings.NewReader(input), nil).Next()
+	var rejected *ModelRejectionError
+	if !errors.As(err, &rejected) || rejected.Status != 404 {
+		t.Fatalf("structured rejection before clipping: %v", err)
+	}
+	generic := string(envFrame(t, map[string]any{"error": map[string]any{"type": "provider_error", "message": "Error in upstream response"}}))
+	_, err = NewInnerSSE(strings.NewReader(generic), nil).Next()
+	var upstream *UpstreamStatusError
+	if !errors.As(err, &upstream) || errors.Is(err, ErrEmptyUpstreamStream) || errors.As(err, &rejected) {
+		t.Fatalf("native generic error must not become empty flow or model rejection: %v", err)
 	}
 }
 

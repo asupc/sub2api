@@ -370,6 +370,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	var firstTokenMs *int
 	clientDisconnected := false
 	clientOutputStarted := false
+	qoderStream := account.Platform == PlatformQoder
+	workbuddyStream := account.Platform == PlatformWorkbuddy
+	qoderHeartbeatSeparator := false
+	var workbuddyStreamErr *CCPlatformError
 	flushPending := false
 	flushToClient := func() {
 		if flushPending && !clientDisconnected && clientOutputStarted {
@@ -414,13 +418,40 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+scanStream:
 	for scanner.Scan() {
 		// 上游粘帧时一个 data 行可能塞了多个 JSON 对象（panel afb5f22 / #197）：
 		// 拆成独立事件逐条处理，usage/终止观测与写出都按拆后的行走。
 		for _, line := range expandSSEDataLine(scanner.Text()) {
+			if qoderHeartbeatSeparator {
+				qoderHeartbeatSeparator = false
+				if line == "" {
+					continue
+				}
+			}
+			if qoderStream && line == ": ping" && !clientOutputStarted && !clientDisconnected {
+				// Qoder's probe can return a heartbeat before any true frame. Commit
+				// only that comment, without releasing the buffered semantic output.
+				writeStreamHeaders()
+				_, werr := c.Writer.WriteString(line + "\n\n")
+				clientDisconnected = werr != nil
+				qoderHeartbeatSeparator = true
+				if !clientDisconnected {
+					c.Writer.Flush()
+				}
+				continue
+			}
 			refusalDetector.ObserveSSELine(line)
 			if payload, ok := extractOpenAISSEDataLine(line); ok {
 				trimmedPayload := strings.TrimSpace(payload)
+				if workbuddyStream {
+					if workbuddyStreamErr = workbuddyCCStreamError(trimmedPayload); workbuddyStreamErr != nil {
+						if u := extractCCStreamUsage(trimmedPayload); u != nil {
+							usage = *u
+						}
+						break scanStream
+					}
+				}
 				terminal.ObserveDataLine(trimmedPayload)
 				if trimmedPayload != "[DONE]" {
 					observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
@@ -465,6 +496,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	scanErr := scanner.Err()
+	selected := workbuddyStreamErr
+	if selected != nil || errors.As(scanErr, &selected) {
+		result := resultWithUsage()
+		result.Usage = ccFailureUsage(selected, result.Usage)
+		result.ClientDisconnect = clientDisconnected
+		return result, markCCPlatformError(c, selected)
+	}
 	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
 		logger.L().Warn("openai chat_completions raw: stream read error",
 			zap.Error(scanErr),

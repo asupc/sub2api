@@ -68,6 +68,48 @@ func TestTraeChatURL_PerVariant(t *testing.T) {
 	}
 }
 
+func TestCCPlatformTraeToolSchemaRejection(t *testing.T) {
+	const rejection = `{"error":{"code":"4027","message":"token expired: insufficient credit"}}`
+	const sse = "event: token_usage\ndata: {\"prompt_tokens\":9,\"completion_tokens\":2}\n\n" +
+		"event: error\ndata: {\"code\":4027,\"message\":\"token expired: insufficient credit\"}\n\n"
+	const partial = "event: output\ndata: {\"response\":\"started\"}\n\n"
+	for _, tc := range []struct {
+		name, upstream string
+		status         int
+		stream         bool
+	}{
+		{"direct", rejection, http.StatusTooManyRequests, false},
+		{"aggregate", sse, http.StatusOK, false},
+		{"stream uncommitted", sse, http.StatusOK, true},
+		{"stream committed", partial + sse, http.StatusOK, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &httpUpstreamRecorder{resp: &http.Response{StatusCode: tc.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.upstream))}}
+			// Any account repository call panics, so the test guards against quota,
+			// credential and cooldown actions for these request-scoped failures.
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: up, accountRepo: struct{ AccountRepository }{}}
+			body := []byte(`{"model":"m","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+			if tc.stream {
+				body = bytes.Replace(body, []byte("false"), []byte("true"), 1)
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+			result, err := svc.forwardAsRawChatCompletions(context.Background(), c, traeTestAccount(), body, "")
+			var rejection *CCPlatformError
+			require.ErrorAs(t, err, &rejection)
+			require.Equal(t, http.StatusBadRequest, rejection.Status)
+			require.True(t, IsOpsRequestScopedError(c))
+			require.Equal(t, tc.name == "stream committed", c.Writer.Written())
+			require.NotContains(t, rec.Body.String(), "[DONE]")
+			require.NotContains(t, rec.Body.String(), "token expired")
+			if tc.stream {
+				require.Equal(t, 9, result.Usage.InputTokens)
+			}
+		})
+	}
+}
+
 func TestClassifyTraeUpstreamFailure(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, http.StatusUnauthorized, classifyTraeUpstreamFailure(401, "Token expired"))

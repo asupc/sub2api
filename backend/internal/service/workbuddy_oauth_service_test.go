@@ -8,13 +8,16 @@ package service
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/workbuddy"
 	"github.com/stretchr/testify/require"
 )
@@ -39,13 +42,13 @@ func wbJSONResponse(status int, body string) *http.Response {
 // wbRepoRecorder 记录型账号仓库桩（未覆盖方法经 nil 嵌入 panic，测试失败显式暴露）。
 type wbRepoRecorder struct {
 	AccountRepository
-	mu            sync.Mutex
-	account       *Account
-	platformList  []Account
-	updateCreds   map[int64]map[string]any
-	updateExtras  []map[int64]map[string]any
-	rateLimited   []time.Time
-	modelLimits   []struct {
+	mu           sync.Mutex
+	account      *Account
+	platformList []Account
+	updateCreds  map[int64]map[string]any
+	updateExtras []map[int64]map[string]any
+	rateLimited  []time.Time
+	modelLimits  []struct {
 		id    int64
 		scope string
 	}
@@ -113,6 +116,18 @@ func (r *wbRepoRecorder) SetError(_ context.Context, _ int64, errorMsg string) e
 	return nil
 }
 
+func (r *wbRepoRecorder) RecoverWorkbuddyNoCreditIfUnchanged(_ context.Context, id int64) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.account == nil || r.account.ID != id || r.account.Status != StatusError || r.account.ErrorMessage != WorkbuddyNoCreditReason {
+		return false, nil
+	}
+	r.clearErrors = append(r.clearErrors, id)
+	r.setSchedulable = append(r.setSchedulable, true)
+	r.account.Status, r.account.ErrorMessage, r.account.Schedulable = StatusActive, "", true
+	return true, nil
+}
+
 func (r *wbRepoRecorder) ClearError(_ context.Context, id int64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -139,11 +154,11 @@ func wbStubClientFactory(t *testing.T, fn wbRoundTripFunc) {
 
 func wbWorkbuddyAccount() *Account {
 	return &Account{
-		ID:      42,
-		Name:    "wb-1",
+		ID:       42,
+		Name:     "wb-1",
 		Platform: PlatformWorkbuddy,
-		Type:    AccountTypeOAuth,
-		Status:  StatusActive,
+		Type:     AccountTypeOAuth,
+		Status:   StatusActive,
 		Credentials: map[string]any{
 			"access_token":  "old-access",
 			"refresh_token": "old-refresh",
@@ -198,6 +213,78 @@ func TestWorkbuddyTokenRefresher_CanAndNeedsRefreshBoundaries(t *testing.T) {
 // 刷新写回。
 // ---------------------------------------------------------------------------
 
+type wbRefreshRepo struct {
+	*wbRepoRecorder
+	persistErr error
+}
+
+func (r *wbRefreshRepo) matches(id int64, expected map[string]any, proxyID *int64) bool {
+	return r.account != nil && r.account.ID == id && r.account.Platform == PlatformWorkbuddy && r.account.Type == AccountTypeOAuth &&
+		reflect.DeepEqual(r.account.Credentials, expected) && reflect.DeepEqual(r.account.ProxyID, proxyID)
+}
+
+func (r *wbRefreshRepo) UpdateWorkbuddyOAuthCredentialsIfUnchanged(_ context.Context, id int64, expected map[string]any, proxyID *int64, credentials map[string]any) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.persistErr != nil {
+		return false, r.persistErr
+	}
+	if !r.matches(id, expected, proxyID) || workbuddyExplicitlyRejected(r.account) {
+		return false, nil
+	}
+	r.updateCreds = map[int64]map[string]any{id: credentials}
+	r.account.Credentials = credentials
+	if _, exists := r.account.Extra[workbuddySessionStrikesExtraKey]; exists {
+		r.account.Extra[workbuddySessionStrikesExtraKey] = 0
+	}
+	return true, nil
+}
+
+func (r *wbRefreshRepo) SetWorkbuddyOAuthRefreshErrorIfCredentialsUnchanged(_ context.Context, id int64, expected map[string]any, proxyID *int64, status, expectedError, message string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.matches(id, expected, proxyID) || r.account.Status != status || r.account.ErrorMessage != expectedError {
+		return false, nil
+	}
+	if status != StatusDisabled {
+		r.account.Status = StatusError
+	}
+	r.account.ErrorMessage = message
+	r.account.Schedulable = false
+	r.setErrors = append(r.setErrors, message)
+	return true, nil
+}
+
+type wbRefreshCache struct {
+	GeminiTokenCache
+	mu       sync.Mutex
+	held     bool
+	leaseErr error
+}
+
+func (c *wbRefreshCache) AcquireWorkbuddyRefreshLock(_ context.Context, _ string, _ time.Duration) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.held || c.leaseErr != nil {
+		return "", c.leaseErr
+	}
+	c.held = true
+	return "test-owner", nil
+}
+
+func (c *wbRefreshCache) ReleaseWorkbuddyRefreshLock(_ context.Context, _, _ string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.held = false
+	return nil
+}
+
+func wbOAuthForRefresh(repo AccountRepository, cache GeminiTokenCache) *WorkbuddyOAuthService {
+	svc := NewWorkbuddyOAuthService(repo, nil)
+	svc.refreshAPI = NewOAuthRefreshAPI(repo, cache)
+	return svc
+}
+
 func TestWorkbuddyRefreshAccountToken_MergesAndWritesBackCredentials(t *testing.T) {
 	var gotPath string
 	wbStubClientFactory(t, func(r *http.Request) (*http.Response, error) {
@@ -206,10 +293,12 @@ func TestWorkbuddyRefreshAccountToken_MergesAndWritesBackCredentials(t *testing.
 		require.Equal(t, "plugin", r.Header.Get("X-Auth-Refresh-Source"))
 		return wbJSONResponse(http.StatusOK, `{"code":0,"msg":"","data":{"accessToken":"new-access","refreshToken":"new-refresh","expiresIn":5184000,"domain":"example.corp"}}`), nil
 	})
-	repo := &wbRepoRecorder{account: wbWorkbuddyAccount()}
-	svc := NewWorkbuddyOAuthService(repo, nil)
+	account := wbWorkbuddyAccount()
+	account.Extra[workbuddySessionStrikesExtraKey] = 2
+	repo := &wbRefreshRepo{wbRepoRecorder: &wbRepoRecorder{account: account}}
+	svc := wbOAuthForRefresh(repo, &wbRefreshCache{})
 
-	updated, err := svc.RefreshAccountToken(context.Background(), wbWorkbuddyAccount())
+	updated, err := svc.RefreshAccountToken(context.Background(), account)
 	require.NoError(t, err)
 	require.Equal(t, "/v2/plugin/auth/token/refresh", gotPath)
 	require.NotNil(t, repo.updateCreds[42])
@@ -223,6 +312,7 @@ func TestWorkbuddyRefreshAccountToken_MergesAndWritesBackCredentials(t *testing.
 	require.Equal(t, "cn", creds["realm"])
 	require.WithinDuration(t, time.Now().Add(60*24*time.Hour), time.Unix(parseInt64(t, creds["expires_at"]), 0), 2*time.Minute)
 	require.Equal(t, "new-access", updated.Credentials["access_token"])
+	require.Zero(t, updated.Extra[workbuddySessionStrikesExtraKey])
 }
 
 func parseInt64(t *testing.T, v any) int64 {
@@ -244,13 +334,163 @@ func TestWorkbuddyRefreshAccountToken_RejectedRefreshTokenIsTerminal(t *testing.
 	wbStubClientFactory(t, func(r *http.Request) (*http.Response, error) {
 		return wbJSONResponse(http.StatusUnauthorized, `{"code":12153,"msg":"Offline user session not found"}`), nil
 	})
-	repo := &wbRepoRecorder{account: wbWorkbuddyAccount()}
-	svc := NewWorkbuddyOAuthService(repo, nil)
+	repo := &wbRefreshRepo{wbRepoRecorder: &wbRepoRecorder{account: wbWorkbuddyAccount()}}
+	svc := wbOAuthForRefresh(repo, &wbRefreshCache{})
 
-	_, err := svc.RefreshAccountToken(context.Background(), wbWorkbuddyAccount())
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "WORKBUDDY_OAUTH_REFRESH_REJECTED")
+	for range 2 {
+		_, err := svc.RefreshAccountToken(context.Background(), wbWorkbuddyAccount())
+		require.Equal(t, "WORKBUDDY_OAUTH_REFRESH_REJECTED", infraerrors.Reason(err))
+	}
 	require.Empty(t, repo.updateCreds, "拒绝的刷新不得写回凭据")
+	require.Equal(t, []string{WorkbuddyRefreshRevokedReason}, repo.setErrors)
+	require.Equal(t, StatusError, repo.account.Status)
+}
+
+func TestWorkbuddyRefreshSharedAcrossEntries(t *testing.T) {
+	account := wbWorkbuddyAccount()
+	account.Credentials["expires_at"] = time.Now().Unix()
+	repo := &wbRefreshRepo{wbRepoRecorder: &wbRepoRecorder{account: account}}
+	api := NewOAuthRefreshAPI(repo, &wbRefreshCache{})
+	oauth := wbOAuthForRefresh(repo, nil)
+	oauth.refreshAPI = api
+	background := &TokenRefreshService{accountRepo: repo, refreshAPI: api, refreshPolicy: DefaultBackgroundRefreshPolicy()}
+	background.SetWorkbuddyOAuthService(oauth)
+	keepalive := &WorkbuddyOpsService{oauthService: oauth}
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	calls := 0
+	wbStubClientFactory(t, func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			close(started)
+			<-unblock
+		}
+		return wbJSONResponse(http.StatusOK, `{"data":{"accessToken":"new-access","refreshToken":"new-refresh"}}`), nil
+	})
+	trigger := snapshotOAuthRefreshAccount(account)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	results := make(chan error, 4)
+	go func() {
+		results <- background.refreshWithRetry(ctx, trigger, oauth.refresher, oauth.refresher, 0)
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("background refresh did not start")
+	}
+	go func() { _, err := keepalive.runKeepalive(ctx, trigger); results <- err }()
+	go func() { _, err := oauth.RefreshAccountToken(ctx, trigger); results <- err }()
+	go func() { _, err := oauth.RefreshAccountToken(withOAuthRefreshRequestPath(ctx), trigger); results <- err }()
+	close(unblock)
+	for range 4 {
+		require.NoError(t, <-results)
+	}
+	require.Equal(t, 1, calls)
+	require.Equal(t, "new-refresh", repo.account.GetCredential("refresh_token"))
+}
+
+func TestWorkbuddyRefreshUsesCurrentRouteForMetadataOnlyChange(t *testing.T) {
+	old := wbWorkbuddyAccount()
+	fresh := snapshotOAuthRefreshAccount(old)
+	fresh.Credentials["model_mapping"].(map[string]any)["new"] = "model"
+	proxyID := int64(23)
+	fresh.ProxyID = &proxyID
+	repo := &wbRefreshRepo{wbRepoRecorder: &wbRepoRecorder{account: fresh}}
+	api := NewOAuthRefreshAPI(repo, &wbRefreshCache{})
+	executor := &refreshAPIExecutorStub{credentials: MergeCredentials(fresh.Credentials, map[string]any{"access_token": "new", "refresh_token": "new"}), canRefresh: func(account *Account) bool {
+		require.Equal(t, &proxyID, account.ProxyID)
+		require.Equal(t, map[string]any{"public": "glm-5.3", "new": "model"}, account.Credentials["model_mapping"])
+		return true
+	}}
+	result, err := api.RefreshIfNeeded(withWorkbuddyForcedRefresh(context.Background()), old, executor, 0)
+	require.NoError(t, err)
+	require.True(t, result.Refreshed)
+	require.Equal(t, 1, executor.refreshCalls)
+}
+
+func TestWorkbuddyRefreshUsesOnlyMatchingGatewayAttempt(t *testing.T) {
+	account := wbWorkbuddyAccount()
+	original, err := http.NewRequest(http.MethodPost, "https://workbuddy.example", nil)
+	require.NoError(t, err)
+	original.Header.Set("Authorization", "Bearer old-access")
+	snapshot := workbuddyRefreshAttemptSnapshot(account, original.Header.Get("Authorization"), "")
+	require.NotNil(t, snapshot)
+	account.Credentials["refresh_token"] = "replacement"
+	require.Equal(t, "old-refresh", snapshot.GetCredential("refresh_token"))
+	require.Nil(t, workbuddyRefreshAttemptSnapshot(account, "Bearer overridden", ""))
+	id := int64(9)
+	account.ProxyID = &id
+	require.Nil(t, workbuddyRefreshAttemptSnapshot(account, "Bearer old-access", ""))
+	redirected := original.Clone(context.Background())
+	redirected.Header.Del("Authorization")
+	resp := &http.Response{Request: redirected}
+	bindWorkbuddyRefreshAttempt(resp, original, snapshot)
+	require.Nil(t, resp.Request.Context().Value(workbuddyRefreshAttemptKey{}))
+}
+
+func TestWorkbuddyRefreshDoesNotReplayOrPauseOnAmbiguousFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		status       int
+		leaseErr     error
+		persistErr   error
+		calls        int
+	}{
+		{name: "bare 401", reason: "WORKBUDDY_OAUTH_REFRESH_FAILED", status: http.StatusUnauthorized, calls: 2},
+		{name: "lease unavailable", reason: "WORKBUDDY_OAUTH_REFRESH_UNAVAILABLE", leaseErr: errors.New("redis down")},
+		{name: "persist failed", reason: "WORKBUDDY_OAUTH_PERSIST_FAILED", status: http.StatusOK, persistErr: errors.New("database down"), calls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			wbStubClientFactory(t, func(*http.Request) (*http.Response, error) {
+				calls++
+				return wbJSONResponse(tc.status, `{"data":{"accessToken":"new-access","refreshToken":"new-refresh"}}`), nil
+			})
+			account := wbWorkbuddyAccount()
+			repo := &wbRefreshRepo{wbRepoRecorder: &wbRepoRecorder{account: account}, persistErr: tc.persistErr}
+			oauth := wbOAuthForRefresh(repo, &wbRefreshCache{leaseErr: tc.leaseErr})
+			_, err := oauth.RefreshAccountToken(context.Background(), account)
+			require.Equal(t, tc.reason, infraerrors.Reason(err))
+			_, err = oauth.RefreshAccountToken(context.Background(), account)
+			require.Error(t, err)
+			require.Equal(t, tc.calls, calls)
+			require.Empty(t, repo.setErrors)
+			require.Empty(t, repo.updateCreds)
+		})
+	}
+}
+
+func TestWorkbuddyRefreshDoesNotOverwriteConcurrentReauthorization(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			repo := &wbRefreshRepo{wbRepoRecorder: &wbRepoRecorder{account: wbWorkbuddyAccount()}}
+			oauth := wbOAuthForRefresh(repo, &wbRefreshCache{})
+			old := snapshotOAuthRefreshAccount(repo.account)
+			calls := 0
+			wbStubClientFactory(t, func(*http.Request) (*http.Response, error) {
+				calls++
+				repo.mu.Lock()
+				fresh := wbWorkbuddyAccount()
+				fresh.Credentials["refresh_token"] = "reauthorized"
+				repo.account = fresh
+				repo.mu.Unlock()
+				if status == http.StatusUnauthorized {
+					return wbJSONResponse(status, `{"code":12153}`), nil
+				}
+				return wbJSONResponse(status, `{"data":{"accessToken":"not-current","refreshToken":"not-current"}}`), nil
+			})
+			current, err := oauth.RefreshAccountToken(context.Background(), old)
+			require.NoError(t, err)
+			require.Equal(t, "reauthorized", current.GetCredential("refresh_token"))
+			current, err = oauth.RefreshAccountToken(context.Background(), old)
+			require.NoError(t, err)
+			require.Equal(t, "reauthorized", current.GetCredential("refresh_token"))
+			require.Equal(t, 1, calls)
+			require.Empty(t, repo.setErrors)
+			require.Empty(t, repo.updateCreds)
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +617,18 @@ func TestWorkbuddyQueryQuota_SnapshotAndNoCreditRecovery(t *testing.T) {
 	require.NotEmpty(t, repo.updateExtras, "wb_quota 快照应写入 extra")
 	require.Equal(t, []int64{42}, repo.clearErrors)
 	require.Equal(t, []bool{true}, repo.setSchedulable)
+}
+
+func TestWorkbuddyQuotaRecoveryDoesNotRescheduleConcurrentRevocation(t *testing.T) {
+	account := wbWorkbuddyAccount()
+	account.Status, account.ErrorMessage = StatusError, WorkbuddyNoCreditReason
+	stale := *account
+	account.ErrorMessage = WorkbuddyRefreshRevokedReason
+	repo := &wbRepoRecorder{account: account}
+	NewWorkbuddyOAuthService(repo, nil).recoverWorkbuddyNoCredit(context.Background(), &stale, &WorkbuddyQuotaSnapshot{Remain: 1})
+	require.Equal(t, WorkbuddyRefreshRevokedReason, account.ErrorMessage)
+	require.False(t, account.Schedulable)
+	require.Empty(t, repo.clearErrors)
 }
 
 func TestWorkbuddyQueryQuota_NoRecoveryForUnrelatedErrors(t *testing.T) {

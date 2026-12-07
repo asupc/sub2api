@@ -62,6 +62,36 @@ func TestLeaderLockCache_ReleaseIsCompareAndDelete(t *testing.T) {
 	require.Equal(t, "B", val, "stale owner must not delete the new owner's lock")
 }
 
+func TestWorkbuddyRefreshLeasePreservesNewOwnerAndLegacyContention(t *testing.T) {
+	leaderCache, redisServer := newLeaderLockTestCache(t)
+	cache := &geminiTokenCache{rdb: leaderCache.rdb}
+	ctx := context.Background()
+	const key = "workbuddy:account:42"
+	const ttl = time.Minute
+
+	ok, err := cache.AcquireRefreshLock(ctx, key, ttl)
+	require.NoError(t, err)
+	require.True(t, ok)
+	busy, err := cache.AcquireWorkbuddyRefreshLock(ctx, key, ttl)
+	require.NoError(t, err)
+	require.Empty(t, busy, "the owner lease and legacy lock use the same Redis key")
+	redisServer.FastForward(ttl)
+	first, err := cache.AcquireWorkbuddyRefreshLock(ctx, key, ttl)
+	require.NoError(t, err)
+	require.NotEmpty(t, first)
+	redisServer.FastForward(ttl)
+	second, err := cache.AcquireWorkbuddyRefreshLock(ctx, key, ttl)
+	require.NoError(t, err)
+	require.NotEmpty(t, second)
+	require.NotEqual(t, first, second)
+	require.NoError(t, cache.ReleaseWorkbuddyRefreshLock(ctx, key, first))
+	current, err := cache.rdb.Get(ctx, oauthRefreshLockKeyPrefix+key).Result()
+	require.NoError(t, err)
+	require.Equal(t, second, current)
+	require.NoError(t, cache.ReleaseWorkbuddyRefreshLock(ctx, key, second))
+	require.False(t, redisServer.Exists(oauthRefreshLockKeyPrefix+key))
+}
+
 func TestLeaderLockCache_TTLExpires(t *testing.T) {
 	cache, mr := newLeaderLockTestCache(t)
 	ctx := context.Background()

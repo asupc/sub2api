@@ -96,6 +96,10 @@ func (s *WorkbuddyOAuthService) probeWorkbuddyQuota(ctx context.Context, account
 	return snapshot, nil
 }
 
+type workbuddyQuotaRecoveryRepository interface {
+	RecoverWorkbuddyNoCreditIfUnchanged(context.Context, int64) (bool, error)
+}
+
 // recoverWorkbuddyNoCredit 余额恢复（或企业不限量）且账号是被 wb_no_credit 罚停的，
 // 清除错误状态并恢复调度。其他来源的 error 不动（避免误恢复人工停用的账号）。
 func (s *WorkbuddyOAuthService) recoverWorkbuddyNoCredit(ctx context.Context, account *Account, snapshot *WorkbuddyQuotaSnapshot) {
@@ -106,12 +110,16 @@ func (s *WorkbuddyOAuthService) recoverWorkbuddyNoCredit(ctx context.Context, ac
 	if !healthy || account.Status != StatusError || account.ErrorMessage != WorkbuddyNoCreditReason {
 		return
 	}
-	if err := s.accountRepo.ClearError(ctx, account.ID); err != nil {
-		slog.Warn("workbuddy no-credit recovery clear error failed", "account_id", account.ID, "error", err)
+	repo, ok := s.accountRepo.(workbuddyQuotaRecoveryRepository)
+	if !ok {
 		return
 	}
-	if err := s.accountRepo.SetSchedulable(ctx, account.ID, true); err != nil {
-		slog.Warn("workbuddy no-credit recovery re-enable failed", "account_id", account.ID, "error", err)
+	recovered, err := repo.RecoverWorkbuddyNoCreditIfUnchanged(ctx, account.ID)
+	if err != nil {
+		slog.Warn("workbuddy no-credit recovery failed", "account_id", account.ID, "error", err)
+		return
+	}
+	if !recovered {
 		return
 	}
 	account.Status = StatusActive

@@ -145,6 +145,13 @@ func DerivePublicKeyPEM(privateKeyPEM string) (string, error) {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: publicDER})), nil
 }
 
+// RefreshTokenRevokedError is an explicit token rejection, not a device or transport failure.
+type RefreshTokenRevokedError struct{}
+
+func (*RefreshTokenRevokedError) Error() string {
+	return "Trae refresh token revoked; reauthorization required"
+}
+
 // TokenRefreshResult refresh_token 换 access token 的结果。
 type TokenRefreshResult struct {
 	// AccessToken 裸 JWT（无前缀）。
@@ -187,6 +194,7 @@ type refreshVariant struct {
 // 本线的钥匙被拒时再试另一把，成功即写回。
 //
 // 变体清单（有设备私钥时）：
+//
 //	| 步 | 端点 | DeviceProof | 产品线 |
 //	| 1 | {account_base}/trae/api/v3/oauth/ExchangeToken      | P1363 | 本线 |
 //	| 2 | 同 1                                                  | DER   | 本线 |
@@ -194,6 +202,7 @@ type refreshVariant struct {
 //	| 4 | 同 1                                                  | 无    | 本线 |
 //	| 5 | 同 1                                                  | P1363 | 另一条线 |
 //	| 6 | 同 1                                                  | 无    | 另一条线 |
+//
 // 无设备私钥时每线只发一步「无 proof」形态（共两步）。
 //
 // 关键语义（与 AuthCode 交换的差异）：
@@ -236,11 +245,11 @@ func RefreshAccessToken(ctx context.Context, httpClient *http.Client, variant Va
 	facts := refreshDeviceFacts(creds)
 
 	type variantPlan struct {
-		line    OAuthLine
-		url     string
+		line     OAuthLine
+		url      string
 		signPath string
-		format  *proofSigFormat
-		tag     string
+		format   *proofSigFormat
+		tag      string
 	}
 	plans := []variantPlan{}
 	for i, ln := range []OAuthLine{ownLine, otherLine} {
@@ -370,13 +379,16 @@ func tryRefreshVariant(ctx context.Context, httpClient *http.Client, plan refres
 	// 火山信封错误：协议级失败（可能是 DeviceProof/设备问题），继续探测下一变体。
 	if metadata, ok := parsed["ResponseMetadata"].(map[string]any); ok {
 		if errObject, ok := metadata["Error"].(map[string]any); ok {
-			code, _ := errObject["Code"].(string)
+			code := refreshErrorCode(errObject["Code"])
+			standard := refreshErrorCode(errObject["StandardCode"])
+			if code == "20101" || standard == "040012" {
+				return "", "", true, false, &RefreshTokenRevokedError{}
+			}
 			if code != "" && code != "0" {
 				message, _ := errObject["Message"].(string)
 				if message == "" {
 					message = "未知错误"
 				}
-				standard, _ := errObject["StandardCode"].(string)
 				// 10101/040004 是「请求参数无效」（协议/形状问题，非凭据问题）：
 				// 火山信封里的 Message 常是未替换的占位符，只能靠码判定。继续探测
 				// 下一变体（形状不同，值得一试），并标记供全链失败后的文案。
@@ -385,7 +397,11 @@ func tryRefreshVariant(ctx context.Context, httpClient *http.Client, plan refres
 			}
 		}
 	}
-	// 旧形态数字 code：唯一可信的「服务端明确拒绝」信号。
+	// Older envelopes can also report a structured revocation code.
+	if code := refreshErrorCode(parsed["code"]); code == "20101" || code == "040012" {
+		return "", "", true, false, &RefreshTokenRevokedError{}
+	}
+	// Preserve the legacy terminal behavior for other nonzero numeric codes.
 	if code, ok := parsed["code"].(float64); ok && code != 0 {
 		message, _ := parsed["message"].(string)
 		if message == "" {
@@ -396,7 +412,18 @@ func tryRefreshVariant(ctx context.Context, httpClient *http.Client, plan refres
 
 	access := findTokenValue(parsed, accessTokenKeys)
 	if access == "" {
-return "", "", false, false, fmt.Errorf("响应中未找到 AccessToken 字段（响应键：%s）", strings.Join(keyPaths(parsed), " | "))
+		return "", "", false, false, fmt.Errorf("响应中未找到 AccessToken 字段（响应键：%s）", strings.Join(keyPaths(parsed), " | "))
 	}
 	return access, findTokenValue(parsed, refreshTokenKeys), false, false, nil
+}
+
+func refreshErrorCode(value any) string {
+	switch code := value.(type) {
+	case string:
+		return code
+	case float64:
+		return fmt.Sprint(code)
+	default:
+		return ""
+	}
 }

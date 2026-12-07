@@ -457,6 +457,40 @@ func TestCampaignCheckinClaimSuccess(t *testing.T) {
 	}
 }
 
+func TestCampaignCheckinReceiptAmountPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name, receipt string
+		want          int
+	}{
+		{"nested_zero_overrides_positive", `,"amount":75,"benefit":{"amount":0}`, 0},
+		{"top_level_zero", `,"amount":0`, 0},
+		{"missing_uses_advertised", `,"benefit":{"amount":null}`, 100},
+		{"top_level_if_nested_null", `,"amount":25,"benefit":{"amount":null}`, 25},
+		{"negative_is_not_missing", `,"amount":-5`, 0},
+		{"malformed_nested_is_not_missing", `,"amount":75,"benefit":{"amount":"invalid"}`, 0},
+		{"malformed_top_level_is_not_missing", `,"amount":{}`, 0},
+		{"numeric_string", `,"benefit":{"amount":"30"}`, 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := campaignServer(t, map[string]http.HandlerFunc{
+				PathCampaigns: jsonHandler(`{"showCampaign":true,"claimable":true,"campaigns":[
+					{"campaignId":"c1","campaignKey":"daily100","actionType":"CLAIM_BENEFIT",
+					 "claimStatus":"CLAIMABLE","benefit":{"kind":"CREDITS","amount":100}}]}`),
+				"/sash/api/v1/me/campaigns/c1/claim": jsonHandler(`{"status":"CLAIMED"` + tc.receipt + `}`),
+			})
+			out, err := client.CampaignCheckin(context.Background(), CampaignCheckinInput{
+				Creds: campaignTestCreds(), OnlyKinds: []string{"", "CREDITS"}, ClaimGap: time.Millisecond,
+			})
+			if err != nil || out == nil || !out.OK || len(out.Claimed) != 1 || out.Earned != tc.want {
+				t.Fatalf("outcome = %+v, err = %v, want %d credits", out, err, tc.want)
+			}
+			if tc.want == 0 && !strings.Contains(out.Message, "本次未新增积分") {
+				t.Fatalf("zero-grant message = %q", out.Message)
+			}
+		})
+	}
+}
+
 // TestCampaignCheckinClaimedWithViewDetails #25 回归：领取后 actionType 被降级
 // VIEW_DETAILS，CLAIMED + amount>0 必须归 already，不能误报"暂无活动"。
 func TestCampaignCheckinClaimedWithViewDetails(t *testing.T) {

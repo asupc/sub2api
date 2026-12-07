@@ -57,6 +57,65 @@ func qoderEnvelopeSSE() string {
 	return strings.Join(frames, "\n\n") + "\n\n"
 }
 
+func TestCCPlatformQoderEarlyFailureSkipsKeepalive(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, body := range []string{"", `data: {"body":"[DONE]"}` + "\n\n", `data: {"statusCodeValue":404,"body":"{\"error\":{\"type\":\"provider_error\",\"message\":\"Cannot find model\"}}"}` + "\n\n"} {
+			resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+			svc := &OpenAIGatewayService{}
+			err := svc.wrapQoderChatResponse(context.Background(), qoderTestAccount(), resp, stream, []byte(`{"model":"m"}`), 0, func() { t.Error("failed conversation registered for keepalive") })
+			var failure *CCPlatformError
+			require.ErrorAs(t, err, &failure)
+			if strings.Contains(body, "provider_error") {
+				require.True(t, failure.RequestScoped)
+				require.Equal(t, http.StatusNotFound, failure.Status)
+			} else {
+				require.False(t, failure.RequestScoped)
+				require.Equal(t, "upstream_empty_stream", failure.Code)
+			}
+			_ = resp.Body.Close()
+		}
+	}
+}
+
+func TestCCPlatformQoderHeartbeatBeforeFailure(t *testing.T) {
+	for _, protocol := range []string{"chat/completions", "messages", "responses"} {
+		t.Run(protocol, func(t *testing.T) {
+			for _, rejection := range []bool{false, true} {
+				upstreamReader, upstreamWriter := io.Pipe()
+				resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: upstreamReader}
+				svc := &OpenAIGatewayService{}
+				account := qoderTestAccount()
+				require.NoError(t, svc.wrapQoderChatResponse(context.Background(), account, resp, true, nil, time.Millisecond, func() { t.Error("failed conversation registered for keepalive") }))
+				go func() {
+					defer upstreamWriter.Close()
+					if rejection {
+						_, _ = io.WriteString(upstreamWriter, `data: {"body":"{\"error\":{\"type\":\"provider_error\",\"message\":\"Cannot find model\"}}"}`+"\n\n")
+					}
+				}()
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+protocol, nil)
+				var err error
+				switch protocol {
+				case "chat/completions":
+					_, err = svc.streamRawChatCompletions(c, resp, account, "m", "m", "m", nil, nil, time.Now(), 1)
+				case "messages":
+					_, err = svc.streamChatCompletionsAsAnthropic(c, resp, "m", "m", "m", nil, nil, time.Now(), account)
+				case "responses":
+					_, err = svc.streamChatCompletionsAsResponses(c, resp, "m", nil, nil, false, nil, "m", "m", nil, nil, time.Now(), account)
+				}
+				_ = resp.Body.Close()
+				var failure *CCPlatformError
+				require.ErrorAs(t, err, &failure)
+				require.Equal(t, rejection, failure.RequestScoped)
+				require.Equal(t, rejection, IsOpsRequestScopedError(c))
+				require.True(t, c.Writer.Written())
+				require.Regexp(t, `^(?:: ping\n\n)+$`, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestQoderChatURL_PerRealm(t *testing.T) {
 	t.Parallel()
 	for realm, wantHost := range map[string]string{
@@ -482,7 +541,7 @@ func TestWrapQoderChatResponse_ClientAbandonDrainsHeartbeat(t *testing.T) {
 	svc := &OpenAIGatewayService{}
 
 	baseline := runtime.NumGoroutine()
-	require.NoError(t, svc.wrapQoderChatResponse(context.Background(), qoderTestAccount(), resp, true, origBody))
+	require.NoError(t, svc.wrapQoderChatResponse(context.Background(), qoderTestAccount(), resp, true, origBody, qoderHeartbeatInterval, nil))
 
 	// 客户端读一帧后断开（关闭转换输出的读端）。
 	buf := make([]byte, 4096)

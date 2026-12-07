@@ -1095,6 +1095,37 @@ type CampaignClaimResult struct {
 	RedemptionCode string `json:"redemption_code"`
 	Amount         int    `json:"amount"`
 	Message        string `json:"message"`
+	amountReported bool
+}
+
+// campaignReceiptAmount distinguishes an omitted grant from an explicit zero or
+// invalid amount. Only omission allows the caller to use the advertised amount.
+func campaignReceiptAmount(benefit, amount json.RawMessage) (int, bool) {
+	var nested struct {
+		Amount json.RawMessage `json:"amount"`
+	}
+	present := func(raw json.RawMessage) bool {
+		raw = bytes.TrimSpace(raw)
+		return len(raw) != 0 && !bytes.Equal(raw, []byte("null"))
+	}
+	if json.Unmarshal(benefit, &nested) == nil && present(nested.Amount) {
+		amount = nested.Amount
+	}
+	if !present(amount) {
+		return 0, false
+	}
+	var n int
+	if err := json.Unmarshal(amount, &n); err != nil {
+		var text string
+		if json.Unmarshal(amount, &text) != nil {
+			return 0, true
+		}
+		n, err = strconv.Atoi(strings.TrimSpace(text))
+		if err != nil {
+			return 0, true
+		}
+	}
+	return max(0, n), true
 }
 
 // campaignFailureCN 领取失败码的中文解释（qoder_accounts.py L784-794）。
@@ -1123,7 +1154,7 @@ func (c *Client) ClaimCampaign(ctx context.Context, creds Credentials, campaignI
 		Replayed       bool            `json:"replayed"`
 		GrantID        string          `json:"grantId"`
 		RedemptionCode string          `json:"redemptionCode"`
-		Amount         int             `json:"amount"`
+		Amount         json.RawMessage `json:"amount"`
 		Benefit        json.RawMessage `json:"benefit"`
 		Success        *bool           `json:"success"`
 		Error          string          `json:"error"`
@@ -1160,15 +1191,7 @@ func (c *Client) ClaimCampaign(ctx context.Context, creds Credentials, campaignI
 	}
 	status := strings.ToUpper(r.Status)
 	failure := strings.ToUpper(r.FailureCode)
-	amount := r.Amount
-	if len(r.Benefit) > 0 {
-		var b struct {
-			Amount int `json:"amount"`
-		}
-		if json.Unmarshal(r.Benefit, &b) == nil && b.Amount > 0 {
-			amount = b.Amount
-		}
-	}
+	amount, amountReported := campaignReceiptAmount(r.Benefit, r.Amount)
 	if failure == "SAME_PERSON_ALREADY_CLAIMED" {
 		// 只按业务码认定同人去重；裸 status=BLOCKED 不足以说明原因，归未确认。
 		if status == "" {
@@ -1202,6 +1225,7 @@ func (c *Client) ClaimCampaign(ctx context.Context, creds Credentials, campaignI
 		GrantID:        r.GrantID,
 		RedemptionCode: code,
 		Amount:         amount,
+		amountReported: amountReported,
 	}
 	if r.Replayed {
 		res.Message = "已领取"
@@ -1466,7 +1490,7 @@ func (c *Client) CampaignCheckin(ctx context.Context, in CampaignCheckinInput) (
 			out.Errors = append(out.Errors, fmt.Sprintf("%s: 上游未确认领取（status=%s）", label, msg))
 		} else {
 			earned := res.Amount
-			if earned <= 0 {
+			if !res.amountReported {
 				earned = item.BenefitAmount
 			}
 			if earned < 0 {
@@ -1498,7 +1522,11 @@ func (c *Client) CampaignCheckin(ctx context.Context, in CampaignCheckinInput) (
 func campaignCheckinMessage(out *CampaignCheckinOutcome) string {
 	switch {
 	case len(out.Claimed) > 0:
-		return fmt.Sprintf("活动领取成功 +%d Credits（%s）", out.Earned, strings.Join(out.Claimed, "、"))
+		labels := strings.Join(out.Claimed, "、")
+		if out.Earned == 0 {
+			return "上游已确认领取（" + labels + "），本次未新增积分"
+		}
+		return fmt.Sprintf("活动领取成功 +%d Credits（%s）", out.Earned, labels)
 	case len(out.Blocked) > 0:
 		return "同人已领取：同一设备/身份下的其他账号本轮已领过（服务端按人去重）"
 	case len(out.Already) > 0:

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -289,9 +290,8 @@ func ParseSoloEvent(event, data string) SoloEvent {
 	case "turn_completion":
 		parsed.FinishReason = "stop"
 	case "error":
-		if code, ok := raw["code"].(float64); ok {
-			c := int64(code)
-			parsed.ErrorCode = &c
+		if code, err := strconv.ParseInt(fmt.Sprint(raw["code"]), 10, 64); err == nil {
+			parsed.ErrorCode = &code
 		}
 		if message, ok := raw["message"].(string); ok && message != "" {
 			parsed.ErrorMessage = message
@@ -639,13 +639,22 @@ func nowUnix() int64 {
 }
 
 // UpstreamError 上游在流内报错的 (code, message)。
+const ToolSchemaErrorCode = 4027
+
 type UpstreamError struct {
 	Code    int64
 	Message string
+	Cause   error // non-nil for a transport failure, never a business rejection
 }
 
 func (e *UpstreamError) Error() string {
 	return fmt.Sprintf("上游错误 %d: %s", e.Code, e.Message)
+}
+
+func (e *UpstreamError) Unwrap() error { return e.Cause }
+
+func (e *UpstreamError) IsToolSchemaRejection() bool {
+	return e != nil && e.Cause == nil && e.Code == ToolSchemaErrorCode
 }
 
 // StreamOutcome 一次流式转换的结果。
@@ -660,8 +669,8 @@ type StreamOutcome struct {
 
 // StreamConvert 把上游响应体流式转换为 OpenAI SSE，逐行送入 onChunk。
 //
-// 总是以 data: [DONE] 收尾（除非 onChunk 返回错误表示客户端已断开），
-// 保证客户端不会悬挂。token_usage 事件先记录、挂到之后的 chunk 上
+// 通常以 data: [DONE] 收尾；4027 交由调用方按入站协议结束，写出失败时也不补发。
+// token_usage 事件先记录、挂到之后的 chunk 上
 // （usage 通常在正文之后才到，done chunk 一定带得上）。
 func StreamConvert(reader io.Reader, chatID, model string, onChunk func(line string) error) StreamOutcome {
 	parser := &SoloParser{}
@@ -719,6 +728,10 @@ func StreamConvert(reader io.Reader, chatID, model string, onChunk func(line str
 				code = *event.ErrorCode
 			}
 			outcome.Error = &UpstreamError{Code: code, Message: event.ErrorMessage}
+			if outcome.Error.IsToolSchemaRejection() {
+				// The caller must render this rejection in the inbound protocol.
+				return false
+			}
 			if onChunk(ErrorLine(code, event.ErrorMessage)) != nil {
 				return false
 			}
@@ -742,7 +755,7 @@ func StreamConvert(reader io.Reader, chatID, model string, onChunk func(line str
 		if err != nil {
 			if err != io.EOF && outcome.Error == nil {
 				// 上游中途断流：不是账号问题，但调用方仍需补发收尾（见下方 SawDone 逻辑）。
-				outcome.Error = &UpstreamError{Code: 0, Message: fmt.Sprintf("上游连接中断：%v", err)}
+				outcome.Error = &UpstreamError{Message: fmt.Sprintf("上游连接中断：%v", err), Cause: err}
 			}
 			break
 		}
@@ -808,17 +821,23 @@ func Aggregate(reader io.Reader, chatID, model string) (map[string]any, *Upstrea
 		if n > 0 {
 			for _, event := range parser.Feed(buf[:n]) {
 				consume(event)
+				if upstreamErr.IsToolSchemaRejection() {
+					return nil, upstreamErr, usage
+				}
 			}
 		}
 		if err != nil {
 			if err != io.EOF && upstreamErr == nil {
-				upstreamErr = &UpstreamError{Code: 0, Message: fmt.Sprintf("上游连接中断：%v", err)}
+				upstreamErr = &UpstreamError{Message: fmt.Sprintf("上游连接中断：%v", err), Cause: err}
 			}
 			break
 		}
 	}
 	for _, event := range parser.Finish() {
 		consume(event)
+		if upstreamErr.IsToolSchemaRejection() {
+			return nil, upstreamErr, usage
+		}
 	}
 
 	if upstreamErr != nil {

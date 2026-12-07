@@ -1,12 +1,71 @@
 package qoder
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// ErrEmptyUpstreamStream indicates that the upstream ended without a usable chunk.
+var ErrEmptyUpstreamStream = errors.New("qoder: upstream stream returned no usable chunks")
+
+// ModelRejectionError retains the explicit HTTP status without upstream details.
+type ModelRejectionError struct {
+	Status int
+}
+
+func (e *ModelRejectionError) Error() string { return "qoder: upstream rejected the requested model" }
+
+// DetectModelRejection recognizes a structured provider rejection, not a free-text
+// match. A successful transport is only eligible when its inner error supplies
+// the request status or has the exact provider error in an error envelope.
+func DetectModelRejection(status int, body []byte) *ModelRejectionError {
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) != nil {
+		return nil
+	}
+	return detectModelRejection(status, obj)
+}
+
+func detectModelRejection(status int, obj map[string]any) *ModelRejectionError {
+	detail := obj
+	if errorValue, exists := obj["error"]; exists {
+		var ok bool
+		detail, ok = errorValue.(map[string]any)
+		if !ok {
+			return nil
+		}
+	} else if status == http.StatusOK {
+		return nil
+	}
+	message, _ := detail["message"].(string)
+	if (detail["code"] != "provider_error" && detail["type"] != "provider_error") ||
+		!strings.EqualFold(strings.TrimSpace(message), "Cannot find model") {
+		return nil
+	}
+	if status == http.StatusOK {
+		for _, candidate := range []map[string]any{detail, obj} {
+			for _, key := range []string{"status", "status_code", "statusCodeValue", "statusCode", "code"} {
+				switch fmt.Sprint(candidate[key]) {
+				case "400":
+					return &ModelRejectionError{Status: http.StatusBadRequest}
+				case "404":
+					return &ModelRejectionError{Status: http.StatusNotFound}
+				}
+			}
+		}
+		status = http.StatusBadRequest
+	}
+	if status == http.StatusBadRequest || status == http.StatusNotFound {
+		return &ModelRejectionError{Status: status}
+	}
+	return nil
+}
 
 // 失败治理三族（qoder_accounts.py L888-918 常量 + qoder_proxy.py
 // open_upstream / _handle_envelope_account_cooldown 的分类逻辑，
@@ -280,7 +339,6 @@ func IsQuotaReject(detail string) bool {
 	kind, _ := QuotaCooldown(detail, time.Now())
 	return kind != ""
 }
-
 
 // EnvelopeCooldown 信封层错误的冷却时长（qoder_proxy.py L3882-3901）：
 //

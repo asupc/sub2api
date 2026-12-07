@@ -24,6 +24,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // 上游基址（realm 路由表，来源：workbuddy2api-panel internal/upstream/client.go New()）。
@@ -148,6 +149,9 @@ func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
 	return s[:n] + "…"
 }
 
@@ -197,6 +201,16 @@ func (c *Client) doJSONRaw(ctx context.Context, req *http.Request) (apiEnvelope,
 	return env, raw, nil
 }
 
+// RefreshTokenRejectedError identifies an explicit rejection by the refresh endpoint.
+// A generic upstream HTTP status or error message does not prove revocation.
+type RefreshTokenRejectedError struct {
+	Code int
+}
+
+func (e *RefreshTokenRejectedError) Error() string {
+	return fmt.Sprintf("WorkBuddy refresh token rejected (code=%d); reauthorization required", e.Code)
+}
+
 // RefreshToken 刷新 access token。成功返回更新后的凭证副本（缺省字段保留旧值），
 // 由调用方持久化写回；本包不改写传入的 Credentials（值类型，天然并发安全）。
 //
@@ -215,10 +229,21 @@ func (c *Client) RefreshToken(ctx context.Context, cred Credentials) (Credential
 	}
 	RefreshHeaders(req, cred)
 
-	data, err := c.doJSON(ctx, req)
+	env, raw, err := c.doJSONRaw(ctx, req)
 	if err != nil {
+		var upstream *Error
+		var response struct {
+			Code json.RawMessage `json:"code"`
+		}
+		if errors.As(err, &upstream) && (upstream.Status >= 500 || upstream.Status == http.StatusProxyAuthRequired) {
+			return cred, err
+		}
+		if json.Unmarshal(raw, &response) == nil && (string(response.Code) == `12153` || string(response.Code) == `"12153"`) {
+			return cred, &RefreshTokenRejectedError{Code: 12153}
+		}
 		return cred, err
 	}
+	data := env.Data
 	var tok struct {
 		AccessToken  string `json:"accessToken"`
 		RefreshToken string `json:"refreshToken"`

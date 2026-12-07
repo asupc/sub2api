@@ -41,8 +41,11 @@ func ProvideTraeOpsService(accountRepo AccountRepository, traeOAuthService *Trae
 
 // ProvideWorkbuddyOAuthService 构造 workbuddy OAuth 会话与刷新服务（登录会话在
 // 进程内，刷新按账号独立调用，无后台任务）。
-func ProvideWorkbuddyOAuthService(accountRepo AccountRepository, proxyRepo ProxyRepository) *WorkbuddyOAuthService {
-	return NewWorkbuddyOAuthService(accountRepo, proxyRepo)
+func ProvideWorkbuddyOAuthService(accountRepo AccountRepository, proxyRepo ProxyRepository, refreshAPI *OAuthRefreshAPI) *WorkbuddyOAuthService {
+	svc := NewWorkbuddyOAuthService(accountRepo, proxyRepo)
+	svc.refreshAPI = refreshAPI
+	workbuddyRequestPathRefresher.Store(svc)
+	return svc
 }
 
 // ProvideWorkbuddyOpsService 构造并启动 workbuddy 运营任务调度（签到 / 旅行 /
@@ -179,6 +182,8 @@ func ProvideTokenRefreshService(
 	proxyRepo ProxyRepository,
 	refreshAPI *OAuthRefreshAPI,
 	runtimeBlocker AccountRuntimeBlocker,
+	workbuddyOAuthService *WorkbuddyOAuthService,
+	qoderOAuthService *QoderOAuthService,
 ) *TokenRefreshService {
 	svc := NewTokenRefreshService(accountRepo, oauthService, openaiOAuthService, geminiOAuthService, antigravityOAuthService, traeOAuthService, cacheInvalidator, schedulerCache, cfg, tempUnschedCache, grokOAuthService)
 	// 注入 OpenAI privacy opt-out 依赖
@@ -188,6 +193,8 @@ func ProvideTokenRefreshService(
 	// 调用侧显式注入后台刷新策略，避免策略漂移
 	svc.SetRefreshPolicy(DefaultBackgroundRefreshPolicy())
 	svc.SetAccountRuntimeBlocker(runtimeBlocker)
+	svc.SetWorkbuddyOAuthService(workbuddyOAuthService)
+	svc.SetQoderOAuthService(qoderOAuthService)
 	svc.Start()
 	return svc
 }
@@ -938,6 +945,7 @@ var ProviderSet = wire.NewSet(
 	wire.Bind(new(GrokOAuthTokenService), new(*GrokOAuthService)),
 	ProvideTraeOAuthService,
 	ProvideTraeOpsService,
+	ProvideWorkbuddyOAuthService,
 	ProvideQoderOAuthService,
 	ProvideQoderOpsService,
 	NewGeminiOAuthService,
