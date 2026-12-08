@@ -88,13 +88,17 @@ func TestAppendUpstreamGeminiModelsPreservesMetadata(t *testing.T) {
 }
 
 // Exercise the real handler's native-upstream branch, including scope fallback.
+// 二开裁剪了 gemini_models_endpoints.go（/v1beta/models 分页透传），列表一律经
+// ForwardAIStudioGET 转发，故不再记录请求对象。
 type geminiMixedModelsUpstream struct {
 	service.HTTPUpstream
 	status int
 	body   string
+	calls  int
 }
 
 func (u *geminiMixedModelsUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	u.calls++
 	return &http.Response{StatusCode: u.status, Header: http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"native-id"}}, Body: io.NopCloser(strings.NewReader(u.body))}, nil
 }
 func TestGeminiNativeModelsMergesNativeUpstream(t *testing.T) {

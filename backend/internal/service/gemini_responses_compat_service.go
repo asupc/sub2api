@@ -1,22 +1,39 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 )
 
-// ForwardAsResponses serves OpenAI Responses API clients (Codex, Codex TUI) on
-// the Gemini platform. The Gemini compat service speaks Anthropic Messages
-// internally, so the request is translated Responses -> Anthropic here, fed
-// through Forward, and the Claude SSE/JSON output is translated back to
-// Responses while it streams.
+type geminiOpenAIProtocol int
+
+const (
+	geminiOpenAIProtocolChatCompletions geminiOpenAIProtocol = iota
+	geminiOpenAIProtocolResponses
+)
+
+type geminiOpenAIForwardOptions struct {
+	protocol           geminiOpenAIProtocol
+	responseFormat     json.RawMessage
+	includeUsage       bool
+	clientToolMapping  apicompat.ResponsesClientToolMapping
+	storeResponseState bool
+	resolvedInputItems []json.RawMessage
+}
+
+// ForwardAsResponses serves OpenAI Responses API clients through Gemini native
+// accounts (/v1beta generateContent / streamGenerateContent, Code Assist OAuth,
+// or Vertex AI). When store is enabled (default true), it caches conversation
+// state by response ID so subsequent turns with previous_response_id replay
+// history against stateless Gemini upstreams.
 func (s *GeminiMessagesCompatService) ForwardAsResponses(
 	ctx context.Context,
 	c *gin.Context,
@@ -24,254 +41,184 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 	body []byte,
 	_ *ParsedRequest,
 ) (*ForwardResult, error) {
+	startTime := time.Now()
+
+	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
+	if err != nil {
+		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
+	}
+	if normalized {
+		body = normalizedBody
+	}
+
+	resolvedBody, resolvedInputItems, shouldStore, prevID, err := s.resolveGeminiResponsesPreviousHistory(ctx, c, body)
+	if err != nil {
+		if errors.Is(err, ErrGeminiResponsesStateNotFound) {
+			return nil, s.writeGeminiResponsesError(
+				c,
+				http.StatusBadRequest,
+				"invalid_request_error",
+				"previous_response_not_found",
+				"previous_response_id",
+				fmt.Sprintf("Previous response with id %q not found.", prevID),
+			)
+		}
+		if prevID != "" {
+			return nil, s.writeGeminiResponsesError(c, http.StatusServiceUnavailable, "api_error", "server_error", "", "Failed to load previous response state")
+		}
+		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
+	}
+
+	adaptedBody, clientToolMapping, err := adaptResponsesClientToolsForAnthropic(resolvedBody)
+	if err != nil {
+		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
+	}
+
 	var responsesReq apicompat.ResponsesRequest
-	if err := json.Unmarshal(body, &responsesReq); err != nil {
-		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+	if err := json.Unmarshal(adaptedBody, &responsesReq); err != nil {
+		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", "Failed to parse request body")
 	}
 	if strings.TrimSpace(responsesReq.Model) == "" {
-		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
+		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "model", "model is required")
 	}
+
+	originalModel := responsesReq.Model
+	clientStream := responsesReq.Stream
 
 	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
 	if err != nil {
-		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
 	}
-	anthropicReq.Stream = responsesReq.Stream
-	anthropicBody, err := json.Marshal(anthropicReq)
+	anthropicReq.Stream = clientStream
+
+	claudeBody, err := json.Marshal(anthropicReq)
 	if err != nil {
-		return nil, fmt.Errorf("marshal anthropic request: %w", err)
+		return nil, fmt.Errorf("marshal responses compat request: %w", err)
 	}
 
-	translator := newClaudeToResponsesWriter(c.Writer, responsesReq.Model, responsesReq.Stream)
-	originalWriter := c.Writer
-	c.Writer = translator
-	result, forwardErr := s.Forward(ctx, c, account, anthropicBody)
-	c.Writer = originalWriter
-	translator.finish()
-
-	if result == nil {
-		return nil, forwardErr
+	var responseFormat json.RawMessage
+	if responsesReq.Text != nil && len(responsesReq.Text.Format) > 0 {
+		responseFormat = responsesReq.Text.Format
 	}
-	if result.Model == "" {
-		result.Model = responsesReq.Model
-	}
-	result.Stream = responsesReq.Stream
-	return result, forwardErr
+
+	return s.forwardClaudeBodyAsOpenAI(ctx, c, account, claudeBody, originalModel, clientStream, startTime, geminiOpenAIForwardOptions{
+		protocol:           geminiOpenAIProtocolResponses,
+		responseFormat:     responseFormat,
+		clientToolMapping:  clientToolMapping,
+		storeResponseState: shouldStore,
+		resolvedInputItems: resolvedInputItems,
+	})
 }
 
-func (s *GeminiMessagesCompatService) writeGeminiResponsesError(c *gin.Context, status int, code, message string) error {
-	writeResponsesError(c, status, code, message)
-	return fmt.Errorf("%s", message)
-}
-
-type claudeResponsesWriterMode int
-
-const (
-	claudeResponsesModeUnknown claudeResponsesWriterMode = iota
-	claudeResponsesModeSSE
-	claudeResponsesModeJSON
-	claudeResponsesModePassthrough
-)
-
-// claudeToResponsesWriter sits between the Gemini compat service (which emits
-// Anthropic Messages JSON/SSE) and the Responses client. It reuses Forward's
-// retries, error mapping, usage accounting and thinking signatures, and only
-// rewrites the wire format.
-type claudeToResponsesWriter struct {
-	gin.ResponseWriter
-
-	mode   claudeResponsesWriterMode
-	status int
-
-	state    *apicompat.AnthropicEventToResponsesState
-	usage    ClaudeUsage
-	sseBuf   bytes.Buffer
-	jsonBuf  bytes.Buffer
-	finished bool
-}
-
-func newClaudeToResponsesWriter(w gin.ResponseWriter, model string, _ bool) *claudeToResponsesWriter {
-	state := apicompat.NewAnthropicEventToResponsesState()
-	state.Model = model
-	return &claudeToResponsesWriter{
-		ResponseWriter: w,
-		status:         http.StatusOK,
-		state:          state,
-	}
-}
-
-func (w *claudeToResponsesWriter) WriteHeader(status int) {
-	if status > 0 {
-		w.status = status
-	}
-	w.ResponseWriter.WriteHeader(status)
-}
-
-func (w *claudeToResponsesWriter) WriteHeaderNow() {
-	w.ResponseWriter.WriteHeaderNow()
-}
-
-func (w *claudeToResponsesWriter) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if w.mode == claudeResponsesModeUnknown {
-		w.mode = w.detectMode()
-	}
-	switch w.mode {
-	case claudeResponsesModeSSE:
-		w.sseBuf.Write(p)
-		return len(p), w.flushSSE()
-	case claudeResponsesModeJSON:
-		w.jsonBuf.Write(p)
-		return len(p), nil
-	default:
-		return w.ResponseWriter.Write(p)
-	}
-}
-
-// WriteString must route through Write: fmt.Fprintf prefers io.StringWriter,
-// which would otherwise skip the Responses translation entirely.
-func (w *claudeToResponsesWriter) WriteString(s string) (int, error) {
-	return w.Write([]byte(s))
-}
-
-func (w *claudeToResponsesWriter) detectMode() claudeResponsesWriterMode {
-	contentType := strings.ToLower(w.ResponseWriter.Header().Get("Content-Type"))
-	switch {
-	case strings.Contains(contentType, "text/event-stream"):
-		return claudeResponsesModeSSE
-	case strings.Contains(contentType, "application/json"):
-		return claudeResponsesModeJSON
-	default:
-		return claudeResponsesModePassthrough
-	}
-}
-
-// flushSSE consumes complete SSE events ("event: ...\ndata: ...\n\n") from the
-// buffer and writes the translated Responses events downstream.
-func (w *claudeToResponsesWriter) flushSSE() error {
-	for {
-		raw := w.sseBuf.Bytes()
-		sep := bytes.Index(raw, []byte("\n\n"))
-		if sep < 0 {
-			return nil
-		}
-		block := append([]byte(nil), raw[:sep]...)
-		w.sseBuf.Next(sep + 2)
-		if err := w.translateSSEBlock(block); err != nil {
-			return err
+func geminiResponseToResponses(
+	geminiResp map[string]any,
+	originalModel string,
+	rawData []byte,
+	usageOverride *ClaudeUsage,
+) (*apicompat.ResponsesResponse, *ClaudeUsage, error) {
+	claudeRespMap, usage := convertGeminiToClaudeMessage(geminiResp, originalModel, rawData, true)
+	if usageOverride != nil && (usageOverride.InputTokens > 0 || usageOverride.OutputTokens > 0 || usageOverride.CacheReadInputTokens > 0) {
+		usage = usageOverride
+		if usageMap, ok := claudeRespMap["usage"].(map[string]any); ok {
+			usageMap["input_tokens"] = usage.InputTokens
+			usageMap["output_tokens"] = usage.OutputTokens
+			if usage.CacheReadInputTokens > 0 {
+				usageMap["cache_read_input_tokens"] = usage.CacheReadInputTokens
+			}
 		}
 	}
+
+	claudeBytes, err := json.Marshal(claudeRespMap)
+	if err != nil {
+		return nil, nil, err
+	}
+	var anthropicResp apicompat.AnthropicResponse
+	if err := json.Unmarshal(claudeBytes, &anthropicResp); err != nil {
+		return nil, nil, err
+	}
+	responsesResp := apicompat.AnthropicToResponsesResponse(&anthropicResp)
+
+	if groundingInfo := extractGeminiGroundingMetadata(geminiResp); groundingInfo != nil {
+		var fullText strings.Builder
+		for _, item := range responsesResp.Output {
+			if item.Type != "message" {
+				continue
+			}
+			for _, part := range item.Content {
+				if part.Type == "output_text" && !strings.HasPrefix(part.Text, "![image](data:") {
+					_, _ = fullText.WriteString(part.Text)
+				}
+			}
+		}
+		if annotations := geminiGroundingToResponsesAnnotations(groundingInfo, fullText.String()); len(annotations) > 0 {
+			attached := false
+			for i := range responsesResp.Output {
+				if responsesResp.Output[i].Type != "message" {
+					continue
+				}
+				for j := range responsesResp.Output[i].Content {
+					part := &responsesResp.Output[i].Content[j]
+					if part.Type == "output_text" && !strings.HasPrefix(part.Text, "![image](data:") {
+						part.Annotations = annotations
+						attached = true
+						break
+					}
+				}
+				if attached {
+					break
+				}
+			}
+		}
+		if wsItems := geminiGroundingToResponsesWebSearchItems(groundingInfo); len(wsItems) > 0 {
+			responsesResp.Output = append(wsItems, responsesResp.Output...)
+		}
+	}
+
+	return responsesResp, usage, nil
 }
 
-func (w *claudeToResponsesWriter) translateSSEBlock(block []byte) error {
-	payload, eventType := parseClaudeSSEBlock(block)
-	if payload == "" {
-		return nil
+func (s *GeminiMessagesCompatService) writeGeminiResponsesJSON(
+	ctx context.Context,
+	c *gin.Context,
+	responsesResp *apicompat.ResponsesResponse,
+	opts geminiOpenAIForwardOptions,
+) error {
+	respBytes, err := json.Marshal(responsesResp)
+	if err != nil {
+		return s.writeGeminiResponsesError(c, http.StatusBadGateway, "upstream_error", "upstream_error", "", "Failed to marshal response")
 	}
-	var event apicompat.AnthropicStreamEvent
-	if err := json.Unmarshal([]byte(payload), &event); err != nil {
-		return nil
-	}
-	if event.Type == "" {
-		event.Type = eventType
-	}
-	if event.Type == "message_start" && event.Message != nil {
-		mergeAnthropicUsage(&w.usage, event.Message.Usage)
-	}
-	if event.Type == "message_delta" && event.Usage != nil {
-		mergeAnthropicUsage(&w.usage, *event.Usage)
-	}
-	syncAnthropicResponsesUsage(w.state, w.usage)
-	normalizeAnthropicEventUsageForResponses(&event, w.usage)
-
-	for _, evt := range apicompat.AnthropicEventToResponsesEvents(&event, w.state) {
-		encoded, err := json.Marshal(evt)
-		if err != nil {
-			continue
-		}
-		if _, err := fmt.Fprintf(w.ResponseWriter, "event: %s\ndata: %s\n\n", evt.Type, encoded); err != nil {
-			return err
+	if restored, changed, restoreErr := apicompat.RestoreResponsesClientToolPayload(respBytes, opts.clientToolMapping); restoreErr == nil && changed {
+		respBytes = restored
+		if opts.storeResponseState {
+			var restoredResp apicompat.ResponsesResponse
+			if json.Unmarshal(respBytes, &restoredResp) == nil {
+				responsesResp = &restoredResp
+			}
 		}
 	}
-	w.ResponseWriter.Flush()
+	if opts.storeResponseState && responsesResp != nil {
+		s.saveGeminiResponsesState(ctx, c, responsesResp.ID, opts.resolvedInputItems, responsesResp.Output)
+	}
+	c.Data(http.StatusOK, "application/json", respBytes)
 	return nil
 }
 
-func parseClaudeSSEBlock(block []byte) (data, eventType string) {
-	for _, line := range strings.Split(string(block), "\n") {
-		line = strings.TrimRight(line, "\r")
-		if payload, ok := parseAnthropicSSEField(line, "event"); ok {
-			eventType = payload
-			continue
-		}
-		if payload, ok := parseAnthropicSSEField(line, "data"); ok {
-			data = payload
-		}
+func (s *GeminiMessagesCompatService) writeGeminiResponsesError(c *gin.Context, status int, errType, code, param, message string) error {
+	MarkResponseCommitted(c)
+	errBody := gin.H{
+		"type":    errType,
+		"message": message,
 	}
-	return data, eventType
-}
-
-// finish flushes the terminal Responses events for streams and converts buffered
-// JSON (success or error) emitted by Forward.
-func (w *claudeToResponsesWriter) finish() {
-	if w.finished {
-		return
+	if code != "" {
+		errBody["code"] = code
+	} else if errType != "" {
+		errBody["code"] = errType
 	}
-	w.finished = true
-	switch w.mode {
-	case claudeResponsesModeSSE:
-		for _, evt := range apicompat.FinalizeAnthropicResponsesStream(w.state) {
-			sse, err := apicompat.ResponsesEventToSSE(evt)
-			if err != nil {
-				continue
-			}
-			_, _ = fmt.Fprint(w.ResponseWriter, sse)
-		}
-		w.ResponseWriter.Flush()
-	case claudeResponsesModeJSON:
-		w.writeJSONResponse()
+	if param != "" {
+		errBody["param"] = param
 	}
-}
-
-func (w *claudeToResponsesWriter) writeJSONResponse() {
-	body := bytes.TrimSpace(w.jsonBuf.Bytes())
-	if len(body) == 0 {
-		return
-	}
-
-	if w.status >= http.StatusBadRequest {
-		var anthropicErr struct {
-			Error struct {
-				Type    string `json:"type"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		code := "server_error"
-		message := strings.TrimSpace(string(body))
-		if err := json.Unmarshal(body, &anthropicErr); err == nil && strings.TrimSpace(anthropicErr.Error.Message) != "" {
-			message = anthropicErr.Error.Message
-			if anthropicErr.Error.Type != "" {
-				code = anthropicErr.Error.Type
-			}
-		}
-		payload, _ := json.Marshal(gin.H{"error": gin.H{"code": code, "message": message}})
-		w.ResponseWriter.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_, _ = w.ResponseWriter.Write(payload)
-		return
-	}
-
-	var anthropicResp apicompat.AnthropicResponse
-	if err := json.Unmarshal(body, &anthropicResp); err != nil {
-		_, _ = w.ResponseWriter.Write(body)
-		return
-	}
-	converted := apicompat.AnthropicToResponsesResponse(&anthropicResp)
-	encoded, err := json.Marshal(converted)
-	if err != nil {
-		_, _ = w.ResponseWriter.Write(body)
-		return
-	}
-	_, _ = w.ResponseWriter.Write(encoded)
+	c.JSON(status, gin.H{
+		"error": errBody,
+	})
+	return fmt.Errorf("%s", message)
 }

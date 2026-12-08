@@ -48,10 +48,6 @@ func (r schedulerTestOpenAIAccountRepo) ListSchedulableByGroupID(ctx context.Con
 	return append([]Account(nil), r.accounts...), nil
 }
 
-func (r schedulerTestOpenAIAccountRepo) ListModelAvailabilityCandidates(ctx context.Context, groupID *int64, _ []string, _ bool) ([]Account, error) {
-	return r.ListSchedulableByGroupID(ctx, *groupID)
-}
-
 func (r schedulerTestOpenAIAccountRepo) ListSchedulableByPlatform(ctx context.Context, platform string) ([]Account, error) {
 	var result []Account
 	for _, acc := range r.accounts {
@@ -64,6 +60,31 @@ func (r schedulerTestOpenAIAccountRepo) ListSchedulableByPlatform(ctx context.Co
 
 func (r schedulerTestOpenAIAccountRepo) ListSchedulableUngroupedByPlatform(ctx context.Context, platform string) ([]Account, error) {
 	return r.ListSchedulableByPlatform(ctx, platform)
+}
+
+// ListModelAvailabilityCandidates 对齐 accountRepository.ListModelAvailabilityCandidates
+// 的 group 分支语义：platforms 为空返回空结果；只返回持久化配置满足
+// active + schedulable 且平台在显式白名单内的账号，忽略限流/过载等瞬态状态。
+// 与本 fake 其余 List* 方法一致，组隔离不在此模拟（fake 内存数据未建组隔离语义）。
+func (r schedulerTestOpenAIAccountRepo) ListModelAvailabilityCandidates(_ context.Context, groupID *int64, platforms []string, _ bool) ([]Account, error) {
+	if groupID == nil || len(platforms) == 0 {
+		return []Account{}, nil
+	}
+	allowed := make(map[string]struct{}, len(platforms))
+	for _, platform := range platforms {
+		allowed[platform] = struct{}{}
+	}
+	result := make([]Account, 0, len(r.accounts))
+	for _, acc := range r.accounts {
+		if acc.Status != StatusActive || !acc.Schedulable {
+			continue
+		}
+		if _, ok := allowed[acc.Platform]; !ok {
+			continue
+		}
+		result = append(result, acc)
+	}
+	return result, nil
 }
 
 type schedulerGroupAwareOpenAIAccountRepo struct {
@@ -1284,10 +1305,10 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_AccountModelRouteOnlyUs
 	repo := schedulerTestOpenAIAccountRepo{accounts: []Account{owner, nonOwner}}
 	ownership, err := (&GatewayService{accountRepo: repo}).resolveCompositeModelOwnership(ctx, groupID, "team-alias")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{TargetPlatforms: []string{PlatformOpenAI}, Matched: true}, ownership)
+	require.Equal(t, CompositeModelOwnership{TargetPlatform: PlatformOpenAI, Matched: true, RequiredClaimStrength: CompositeClaimExplicit}, ownership)
 	ctx = WithCompositeRouteDecision(ctx, CompositeRouteDecision{
 		Matched: true, Source: CompositeRouteSourceAccount, GroupID: groupID,
-		PublicModel: "team-alias", TargetPlatform: ownership.TargetPlatforms[0], UpstreamModel: "team-alias",
+		PublicModel: "team-alias", TargetPlatform: ownership.TargetPlatform, UpstreamModel: "team-alias",
 	})
 
 	for _, tt := range []struct {
@@ -1725,7 +1746,11 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SkipsQuarantinedSharedP
 			maxEntries:       16,
 		}),
 	}
-	svc.openaiProxyStreamCircuit.recordFailure(proxyA, time.Now())
+	// Both accounts on proxyA are quarantined: the healthy proxyB account must
+	// win. Quarantining only one account is covered by the dedicated peer test
+	// below (#5010).
+	svc.openaiProxyStreamCircuit.recordFailure(circuitTestKey(469801, proxyA), time.Now())
+	svc.openaiProxyStreamCircuit.recordFailure(circuitTestKey(469802, proxyA), time.Now())
 
 	selection, _, err := svc.SelectAccountWithScheduler(
 		context.Background(), nil, "", "", "gpt-5.6-sol", nil, OpenAIUpstreamTransportAny, false,
@@ -1734,6 +1759,41 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SkipsQuarantinedSharedP
 	require.NotNil(t, selection)
 	require.NotNil(t, selection.Account)
 	require.Equal(t, int64(469803), selection.Account.ID)
+}
+
+func TestOpenAIGatewayService_SelectAccountWithScheduler_QuarantinedAccountKeepsPeerOnSharedProxy(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+
+	proxyA := int64(5010)
+	proxyB := int64(5011)
+	accounts := []Account{
+		{ID: 501001, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0, ProxyID: &proxyA},
+		{ID: 501002, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0, ProxyID: &proxyA},
+		{ID: 501003, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 5, ProxyID: &proxyB},
+	}
+	cfg := &config.Config{}
+	cfg.Gateway.Scheduling.LoadBatchEnabled = false
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerTestOpenAIAccountRepo{accounts: accounts},
+		cfg:                cfg,
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
+		openaiProxyStreamCircuit: newOpenAIProxyStreamCircuit(openAIProxyStreamCircuitSettings{
+			failureThreshold: 1,
+			failureWindow:    time.Minute,
+			quarantineTTL:    10 * time.Minute,
+			maxEntries:       16,
+		}),
+	}
+	svc.openaiProxyStreamCircuit.recordFailure(circuitTestKey(501001, proxyA), time.Now())
+
+	selection, _, err := svc.SelectAccountWithScheduler(
+		context.Background(), nil, "", "", "gpt-5.6-sol", nil, OpenAIUpstreamTransportAny, false,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.Equal(t, int64(501002), selection.Account.ID,
+		"one failing account must not quarantine its peer on the same proxy (#5010)")
 }
 
 func TestOpenAIGatewayService_SelectAccountWithScheduler_FailsOpenWhenAllProxiesQuarantined(t *testing.T) {
@@ -1759,7 +1819,9 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_FailsOpenWhenAllProxies
 			maxEntries:       16,
 		}),
 	}
-	tripped, _ := svc.openaiProxyStreamCircuit.recordFailure(proxyA, time.Now())
+	tripped, _ := svc.openaiProxyStreamCircuit.recordFailure(circuitTestKey(505601, proxyA), time.Now())
+	require.True(t, tripped)
+	tripped, _ = svc.openaiProxyStreamCircuit.recordFailure(circuitTestKey(505602, proxyA), time.Now())
 	require.True(t, tripped)
 
 	selection, _, err := svc.SelectAccountWithScheduler(
@@ -1770,8 +1832,9 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_FailsOpenWhenAllProxies
 	require.NotNil(t, selection.Account)
 	require.NotNil(t, selection.Account.ProxyID)
 	require.Equal(t, proxyA, *selection.Account.ProxyID)
-	require.True(t, svc.openaiProxyStreamCircuit.isBlocked(proxyA, time.Now()),
+	require.True(t, svc.openaiProxyStreamCircuit.isBlocked(circuitTestKey(505601, proxyA), time.Now()),
 		"fail-open must not clear the quarantine; only a completed stream or TTL expiry does")
+	require.True(t, svc.openaiProxyStreamCircuit.isBlocked(circuitTestKey(505602, proxyA), time.Now()))
 }
 
 func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyRateLimitedAccountFallsBackToFreshCandidate(t *testing.T) {
@@ -2284,7 +2347,7 @@ func TestOpenAIGatewayService_RecheckSelectedOpenAIAccountFromDB_SimpleModeUsesF
 	requestedGroupID := int64(100)
 
 	for _, groupID := range []*int64{nil, &requestedGroupID} {
-		fresh := svc.recheckSelectedOpenAIAccountFromDB(context.Background(), &grouped, groupID, newOpenAIPlatformConstraint(PlatformOpenAI), "gpt-5.1", false, "")
+		fresh := svc.recheckSelectedOpenAIAccountFromDB(context.Background(), &grouped, groupID, PlatformOpenAI, "gpt-5.1", false, "")
 		require.NotNil(t, fresh)
 		require.Equal(t, grouped.ID, fresh.ID)
 	}
@@ -2297,8 +2360,8 @@ func TestOpenAIGatewayService_RecheckSelectedOpenAIAccountFromDB_SimpleModeUsesF
 		cfg:               &config.Config{RunMode: config.RunModeStandard},
 		schedulerSnapshot: &SchedulerSnapshotService{cache: &openAISnapshotCacheStub{}},
 	}
-	require.Nil(t, standardSvc.recheckSelectedOpenAIAccountFromDB(context.Background(), &grouped, nil, newOpenAIPlatformConstraint(PlatformOpenAI), "gpt-5.1", false, ""))
-	require.NotNil(t, standardSvc.recheckSelectedOpenAIAccountFromDB(context.Background(), &ungrouped, nil, newOpenAIPlatformConstraint(PlatformOpenAI), "gpt-5.1", false, ""))
+	require.Nil(t, standardSvc.recheckSelectedOpenAIAccountFromDB(context.Background(), &grouped, nil, PlatformOpenAI, "gpt-5.1", false, ""))
+	require.NotNil(t, standardSvc.recheckSelectedOpenAIAccountFromDB(context.Background(), &ungrouped, nil, PlatformOpenAI, "gpt-5.1", false, ""))
 }
 
 func TestOpenAIGatewayService_SelectAccountWithScheduler_PreviousResponseSticky(t *testing.T) {
@@ -3954,10 +4017,10 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_LegacyAccountModelRoute
 	repo := schedulerTestOpenAIAccountRepo{accounts: []Account{owner, nonOwner}}
 	ownership, err := (&GatewayService{accountRepo: repo}).resolveCompositeModelOwnership(ctx, groupID, "team-alias")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{TargetPlatforms: []string{PlatformOpenAI}, Matched: true}, ownership)
+	require.Equal(t, CompositeModelOwnership{TargetPlatform: PlatformOpenAI, Matched: true, RequiredClaimStrength: CompositeClaimExplicit}, ownership)
 	ctx = WithCompositeRouteDecision(ctx, CompositeRouteDecision{
 		Matched: true, Source: CompositeRouteSourceAccount, GroupID: groupID,
-		PublicModel: "team-alias", TargetPlatform: ownership.TargetPlatforms[0], UpstreamModel: "team-alias",
+		PublicModel: "team-alias", TargetPlatform: ownership.TargetPlatform, UpstreamModel: "team-alias",
 	})
 
 	for _, tt := range []struct {
@@ -4054,71 +4117,47 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_LegacyAccountModelRoute
 	}
 }
 
-// Scenario: 复合分组同族多平台统一调度——platformOverride 集合合并两平台账号池，
-// 跨平台 failover 生效，归属闸门（仅认领账号可服务）延续。
-func TestOpenAIGatewayService_SelectAccountWithScheduler_MultiPlatformUnifiedPool(t *testing.T) {
-	groupID := int64(79)
-	ctx := WithCompositeRouteDecision(context.Background(), CompositeRouteDecision{
-		Matched:         true,
-		Source:          CompositeRouteSourceAccount,
-		GroupID:         groupID,
-		PublicModel:     "shared-alias",
-		TargetPlatforms: []string{PlatformQoder, PlatformWorkbuddy},
-		UpstreamModel:   "shared-alias",
-		Endpoint:        CompositeRouteEndpointChatCompletions,
-	})
-
-	newRepo := func() *schedulerTestOpenAIAccountRepo {
-		repo := &schedulerTestOpenAIAccountRepo{accounts: []Account{
-			{
-				ID: 1, Platform: PlatformQoder, Type: AccountTypeOAuth, Priority: 1,
-				Status: StatusActive, Schedulable: true, Concurrency: 1,
-				Credentials: map[string]any{"model_mapping": map[string]any{"shared-alias": "qoder-internal"}},
-				GroupIDs:    []int64{groupID},
-			},
-			{
-				ID: 2, Platform: PlatformWorkbuddy, Type: AccountTypeOAuth, Priority: 2,
-				Status: StatusActive, Schedulable: true, Concurrency: 1,
-				Credentials: map[string]any{"model_mapping": map[string]any{"shared-alias": "workbuddy-internal"}},
-				GroupIDs:    []int64{groupID},
-			},
-			{
-				// 非认领账号：同分组 openai 平台但未声明该别名映射
-				ID: 3, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Priority: 0,
-				Status: StatusActive, Schedulable: true, Concurrency: 1,
-				GroupIDs: []int64{groupID},
-			},
-		}}
-		return repo
+func TestOpenAISelectionFilterStats_ModelRateLimitReasonBreakdown(t *testing.T) {
+	model := "gpt-5.4"
+	resetAt := time.Now().Add(2 * time.Minute).UTC().Format(time.RFC3339)
+	accounts := []Account{
+		{
+			ID:          41001,
+			Platform:    PlatformOpenAI,
+			Status:      StatusActive,
+			Schedulable: true,
+			Extra:       modelRateLimitExtra(model, resetAt, upstreamModelNotFoundReason),
+		},
+		{
+			ID:          41002,
+			Platform:    PlatformOpenAI,
+			Status:      StatusActive,
+			Schedulable: true,
+			Extra:       modelRateLimitExtra(model, resetAt, ""),
+		},
 	}
-	svc := &OpenAIGatewayService{accountRepo: newRepo()}
 
-	// 1. 统一池：优先级最高的认领账号胜出（qoder #1）
-	selection, _, err := svc.SelectAccountWithSchedulerForCapability(
-		ctx, &groupID, "", "", "shared-alias", nil,
-		OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions,
-		false, false, false, PlatformQoder, PlatformWorkbuddy,
-	)
-	require.NoError(t, err)
-	require.NotNil(t, selection)
-	require.Equal(t, int64(1), selection.Account.ID)
+	filterStats := openAISelectionFilterStats{pool: len(accounts)}
+	for i := range accounts {
+		filterStats.exclude("model_rate_limited")
+		filterStats.excludeModelRateLimited(context.Background(), &accounts[i], model)
+	}
 
-	// 2. 跨平台 failover：排除 qoder 账号后落到 workbuddy 认领账号
-	selection, _, err = svc.SelectAccountWithSchedulerForCapability(
-		ctx, &groupID, "", "", "shared-alias", map[int64]struct{}{1: {}},
-		OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions,
-		false, false, false, PlatformQoder, PlatformWorkbuddy,
-	)
-	require.NoError(t, err)
-	require.NotNil(t, selection)
-	require.Equal(t, int64(2), selection.Account.ID)
-	require.Equal(t, PlatformWorkbuddy, selection.Account.Platform)
+	summary := filterStats.summary("")
+	require.Contains(t, summary, "pool=2, filtered: model_rate_limited=2",
+		"the aggregate token must stay byte-compatible for the handler regex")
+	require.Contains(t, summary, "model_rate_limited_reasons=other:1,upstream_404_model_not_found:1",
+		"the breakdown must attribute each cooldown to its persisted reason")
+}
 
-	// 3. 归属闸门：两个认领账号都被排除后不可兜底到非认领账号 #3
-	_, _, err = svc.SelectAccountWithSchedulerForCapability(
-		ctx, &groupID, "", "", "shared-alias", map[int64]struct{}{1: {}, 2: {}},
-		OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions,
-		false, false, false, PlatformQoder, PlatformWorkbuddy,
-	)
-	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+func TestOpenAISelectionFilterStats_SummaryWithoutBreakdownIsUnchanged(t *testing.T) {
+	stats := openAISelectionFilterStats{
+		pool:    3,
+		reasons: map[string]int{"model_rate_limited": 2, "runtime_blocked": 1},
+	}
+	require.Equal(t, "pool=3, filtered: model_rate_limited=2 runtime_blocked=1", stats.summary(""))
+
+	withExtra := stats.summary("selection_order_empty")
+	require.Equal(t, "pool=3, filtered: model_rate_limited=2 runtime_blocked=1, selection_order_empty", withExtra,
+		"the trailing stage marker must stay last when no breakdown exists")
 }

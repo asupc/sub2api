@@ -760,13 +760,13 @@ func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user 
 	}
 
 	// user × platform quota 仅在 standard（余额）模式生效；订阅模式豁免。
-	// 复合分组多平台统一调度决策下（QuotaPlatform 返回空、ctx 携带候选集合），
+	// 复合分组账号池决策下（QuotaPlatform 返回空、ctx 携带候选池），
 	// 平台配额按"任一候选平台有余量即放行"预检（未配置配额的成员视为通过；
 	// 实际计量仍按选号后的真实平台）。
 	if !isSubscriptionMode {
 		quotaPlatforms := []string{platform}
 		if platform == "" {
-			if ctxPlatforms, multi := ResolvedTargetPlatformsFromContext(ctx); multi {
+			if ctxPlatforms := CompositeCandidatePlatformsFromContext(ctx); len(ctxPlatforms) > 0 {
 				quotaPlatforms = ctxPlatforms
 			}
 		}
@@ -1119,6 +1119,7 @@ func circuitStateString(state billingCircuitBreakerState) string {
 //     免除 DB 查询。
 //  2. cache MISS 或旧版 entry（SchemaVersion==0）→ 查 DB 回填完整 entry（含 limits/window_start）。
 //  3. Redis 故障（err != nil）→ fail-open，查 DB 做一次性检查，不回填。
+//
 // checkUserPlatformQuotaEligibilityAnyOf 按平台集合预检用户×平台配额：
 // 单成员直接委托单平台检查；多成员时任一平台通过（无配额配置视为通过）
 // 即放行，全部成员拒绝才返回第一个错误（复合分组多平台统一调度的准入语义）。
@@ -1432,4 +1433,31 @@ func (s *BillingCacheService) HasUserPlatformQuotaLimit(ctx context.Context, use
 		return true
 	}
 	return entry.DailyLimitUSD != nil || entry.WeeklyLimitUSD != nil || entry.MonthlyLimitUSD != nil
+}
+
+// CheckUserPlatformQuotaEligibilityForRequest 是 checkUserPlatformQuotaEligibility
+// 的导出薄包装，供 composite 账号池在账号选定后按实际 platform 补做 user×platform
+// 配额预检（准入 CheckBillingEligibility 时池请求还没有 resolved 平台，传空跳过了
+// 该维度），不得只后扣不预检。
+//
+// 语义约束：
+//   - 纯检查 + cache 回填：不写 RPM 计数、不触碰熔断器、不扣费、不写任何请求持久
+//     状态。调用方绝不能用 CheckBillingEligibility 代替本检查——那会二次计数 RPM。
+//   - 豁免条件与 CheckBillingEligibility 完全一致：simple 模式跳过；订阅分组且
+//     subscription 非 nil 跳过（user×platform quota 仅在 standard 余额模式生效）。
+//   - platform 为空或 repo 未装配时放行（与内部实现同一守卫）。
+func (s *BillingCacheService) CheckUserPlatformQuotaEligibilityForRequest(ctx context.Context, user *User, group *Group, subscription *UserSubscription, platform string) error {
+	if s == nil {
+		return nil
+	}
+	if s.cfg.RunMode == config.RunModeSimple {
+		return nil
+	}
+	if group != nil && group.IsSubscriptionType() && subscription != nil {
+		return nil
+	}
+	if user == nil {
+		return nil
+	}
+	return s.checkUserPlatformQuotaEligibility(ctx, user.ID, platform)
 }

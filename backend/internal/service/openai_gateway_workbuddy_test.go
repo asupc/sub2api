@@ -102,10 +102,10 @@ func TestCCPlatformWorkbuddyTerminatesOnlyOnValidEOF(t *testing.T) {
 				var err error
 				terminal := "event: message_stop"
 				if protocol == "messages" {
-					result, err = svc.streamChatCompletionsAsAnthropic(c, resp, "m", "m", "m", nil, nil, time.Now(), account)
+					result, err = svc.streamChatCompletionsAsAnthropic(c, resp, account, "m", "m", "m", nil, nil, time.Now())
 				} else {
 					terminal = "event: response.completed"
-					result, err = svc.streamChatCompletionsAsResponses(c, resp, "m", nil, nil, false, nil, "m", "m", nil, nil, time.Now(), account)
+					result, err = svc.streamChatCompletionsAsResponses(c, resp, account, "m", nil, nil, false, nil, "m", "m", nil, nil, time.Now())
 				}
 				switch {
 				case tc.cancel:

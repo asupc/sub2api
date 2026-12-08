@@ -201,7 +201,18 @@ func TestCompositeTargetPlatformMiddlewareRejectsOnlyOAuthAmbiguousOwnership(t *
 		t.Run(tc.name, func(t *testing.T) {
 			resolver := service.NewCompositeRouteResolver(nil)
 			resolver.SetModelOwnershipResolver(func(context.Context, int64, string) (service.CompositeModelOwnership, error) {
-				return service.CompositeModelOwnership{Ambiguous: true, OpenAIGatewayOAuthClaimed: tc.oauthClaimed}, nil
+				if tc.oauthClaimed {
+					// 遗留 Ambiguous 形态（无候选池）：含 OpenAI 网关族 OAuth 声明方时
+					// 入口必须拒绝，不能落到默认 Anthropic handler 后再按模型名猜平台。
+					return service.CompositeModelOwnership{Ambiguous: true, OpenAIGatewayOAuthClaimed: true}, nil
+				}
+				// composite 归属模型下 API Key 跨平台歧义是稳定候选池（Matched=true +
+				// CandidatePlatforms），由统一 OpenAI 兼容选择器解析平台，入口放行且
+				// 不在此解析单平台。
+				return service.CompositeModelOwnership{
+					Matched:            true,
+					CandidatePlatforms: []string{service.PlatformDeepseek, service.PlatformOpenAI},
+				}, nil
 			})
 			router := gin.New()
 			router.Use(gin.HandlerFunc(servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
@@ -416,12 +427,15 @@ func TestCompositeLiveRouteDispatchesBySessionModelNotTopLevelAlias(t *testing.T
 	require.Equal(t, http.StatusNoContent, w.Code)
 }
 
-// Scenario: 同族多平台所有权——入口写集合、不写单值、body 不改写
-func TestCompositeTargetPlatformMiddlewareMultiPlatformOwnershipWritesSetNotSingle(t *testing.T) {
+// Scenario: 账号池所有权——入口写候选池、不写单值、body 不改写
+func TestCompositeTargetPlatformMiddlewarePoolOwnershipWritesCandidatesNotSingle(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	resolver := service.NewCompositeRouteResolver(nil)
 	resolver.SetModelOwnershipResolver(func(context.Context, int64, string) (service.CompositeModelOwnership, error) {
-		return service.CompositeModelOwnership{TargetPlatforms: []string{service.PlatformQoder, service.PlatformWorkbuddy}, Matched: true}, nil
+		return service.CompositeModelOwnership{
+			Matched:            true,
+			CandidatePlatforms: []string{service.PlatformQoder, service.PlatformWorkbuddy},
+		}, nil
 	})
 	router := gin.New()
 	groupID := int64(1)
@@ -434,14 +448,13 @@ func TestCompositeTargetPlatformMiddlewareMultiPlatformOwnershipWritesSetNotSing
 	})))
 	router.Use(compositeTargetPlatformMiddleware(resolver))
 	router.POST("/v1/chat/completions", func(c *gin.Context) {
-		platforms, multi := service.ResolvedTargetPlatformsFromContext(c.Request.Context())
-		require.True(t, multi, "multi-platform set must be written to ctx")
-		require.Equal(t, []string{service.PlatformQoder, service.PlatformWorkbuddy}, platforms)
+		candidates := service.CompositeCandidatePlatformsFromContext(c.Request.Context())
+		require.Equal(t, []string{service.PlatformQoder, service.PlatformWorkbuddy}, candidates)
 		_, hasSingle := service.ResolvedTargetPlatformFromContext(c.Request.Context())
 		require.False(t, hasSingle, "single-platform key must stay unset until an account is selected")
 		body, err := io.ReadAll(c.Request.Body)
 		require.NoError(t, err)
-		require.JSONEq(t, `{"model":"shared-alias"}`, string(body), "ownership-sourced decision must not rewrite the body model")
+		require.JSONEq(t, `{"model":"shared-alias"}`, string(body), "ownership-sourced pool decision must not rewrite the body model")
 		c.Status(http.StatusNoContent)
 	})
 
@@ -452,8 +465,8 @@ func TestCompositeTargetPlatformMiddlewareMultiPlatformOwnershipWritesSetNotSing
 	require.Equal(t, http.StatusNoContent, w.Code)
 }
 
-// Scenario: 多平台集合下 getGroupPlatform 返回族代表（排序首个成员）
-func TestGetGroupPlatformMultiPlatformSetReturnsFamilyRepresentative(t *testing.T) {
+// Scenario: 账号池请求 getGroupPlatform 保持 composite 哨兵（池的族归属由 dispatcher 判定）
+func TestGetGroupPlatformPoolRequestReturnsCompositeSentinel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	groupID := int64(1)
@@ -471,17 +484,17 @@ func TestGetGroupPlatformMultiPlatformSetReturnsFamilyRepresentative(t *testing.
 	})
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
-	ctx := service.WithResolvedTargetPlatforms(req.Context(), []string{service.PlatformWorkbuddy, service.PlatformQoder})
+	ctx := service.WithCompositeCandidatePlatforms(req.Context(), []string{service.PlatformWorkbuddy, service.PlatformQoder})
 	req = req.WithContext(ctx)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 
 	require.Equal(t, http.StatusNoContent, w.Code)
-	require.Equal(t, service.PlatformQoder, observed, "family representative must be the sorted first member")
+	require.Equal(t, service.PlatformComposite, observed, "pool request must not collapse to a member platform")
 }
 
-// Scenario: 平台专属门对多平台集合按交集放行
-func TestResolvedPlatformSetIntersectsGatesMultiPlatformRequests(t *testing.T) {
+// Scenario: 平台专属门对候选池按交集放行
+func TestResolvedPlatformSetIntersectsGatesPoolRequests(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	groupID := int64(1)
@@ -502,18 +515,71 @@ func TestResolvedPlatformSetIntersectsGatesMultiPlatformRequests(t *testing.T) {
 		c.Status(http.StatusNoContent)
 	})
 
-	// 集合含 openai → openai-only 门放行；同一集合不含 grok → grok 门拒绝。
 	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{}`))
-	ctx := service.WithResolvedTargetPlatforms(req.Context(), []string{service.PlatformOpenAI, service.PlatformQoder})
+	ctx := service.WithCompositeCandidatePlatforms(req.Context(), []string{service.PlatformOpenAI, service.PlatformQoder})
 	req = req.WithContext(ctx)
 	router.ServeHTTP(httptest.NewRecorder(), req)
 	require.True(t, allowed)
 
 	req = httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader(`{}`))
-	ctx = service.WithResolvedTargetPlatforms(req.Context(), []string{service.PlatformOpenAI, service.PlatformQoder})
+	ctx = service.WithCompositeCandidatePlatforms(req.Context(), []string{service.PlatformOpenAI, service.PlatformQoder})
 	req = req.WithContext(ctx)
 	router.ServeHTTP(httptest.NewRecorder(), req)
 	require.True(t, denied)
+}
+
+func TestCompositeGeminiTargetPlatformMiddlewareIgnoresForeignWildcardAndNarrowsAntigravityPool(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	runCase := func(t *testing.T, ownership service.CompositeModelOwnership, wantPlatform string) {
+		t.Helper()
+		resolver := service.NewCompositeRouteResolver(nil)
+		resolver.SetModelOwnershipResolver(func(context.Context, int64, string) (service.CompositeModelOwnership, error) {
+			return ownership, nil
+		})
+		router := gin.New()
+		router.Use(gin.HandlerFunc(servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
+			groupID := int64(1)
+			c.Set(string(servermiddleware.ContextKeyAPIKey), &service.APIKey{
+				GroupID: &groupID,
+				Group:   &service.Group{ID: groupID, Platform: service.PlatformComposite},
+			})
+			c.Next()
+		})))
+		router.Use(compositeGeminiTargetPlatformMiddleware(resolver))
+		router.POST("/v1beta/models/*modelAction", func(c *gin.Context) {
+			platform, ok := service.ResolvedTargetPlatformFromContext(c.Request.Context())
+			require.True(t, ok)
+			require.Equal(t, wantPlatform, platform)
+			if source, hasSource := service.CompositeRouteSourceFromContext(c.Request.Context()); hasSource {
+				require.Equal(t, service.CompositeRouteSourceAccount, source,
+					"pool narrowed to single target must downgrade source to account_model so claim tier stays enforced")
+			}
+			c.Status(http.StatusNoContent)
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-pro:generateContent", strings.NewReader(`{"contents":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusNoContent, w.Code)
+	}
+
+	t.Run("foreign_wildcard_does_not_override_gemini_v1beta_default", func(t *testing.T) {
+		runCase(t, service.CompositeModelOwnership{
+			Matched:               true,
+			TargetPlatform:        service.PlatformDeepseek,
+			RequiredClaimStrength: service.CompositeClaimWildcard,
+		}, service.PlatformGemini)
+	})
+
+	t.Run("antigravity_plus_openai_pool_narrows_to_antigravity", func(t *testing.T) {
+		runCase(t, service.CompositeModelOwnership{
+			Matched:               true,
+			CandidatePlatforms:    []string{service.PlatformAntigravity, service.PlatformOpenAI},
+			RequiredClaimStrength: service.CompositeClaimExplicit,
+		}, service.PlatformAntigravity)
+	})
 }
 
 // A route that rewrites the model to a Claude 5.5 model also rewrites a

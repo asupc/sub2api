@@ -13,7 +13,13 @@ type compositeOwnershipAccountRepo struct {
 	accounts []Account
 }
 
-func (r *compositeOwnershipAccountRepo) ListModelAvailabilityCandidates(context.Context, *int64, []string, bool) ([]Account, error) {
+func (r *compositeOwnershipAccountRepo) ListModelAvailabilityCandidates(_ context.Context, groupID *int64, platforms []string, _ bool) ([]Account, error) {
+	if groupID == nil {
+		return nil, nil
+	}
+	if len(platforms) == 0 {
+		return nil, nil
+	}
 	return r.accounts, nil
 }
 
@@ -42,45 +48,51 @@ func TestResolveCompositeModelOwnershipKeepsProviderAccountsIsolated(t *testing.
 
 	deepSeekOwnership, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "reasoning-alias")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{TargetPlatforms: []string{PlatformDeepseek}, Matched: true}, deepSeekOwnership)
+	require.Equal(t, CompositeModelOwnership{TargetPlatform: PlatformDeepseek, Matched: true, RequiredClaimStrength: CompositeClaimExplicit}, deepSeekOwnership)
 
 	openAIOwnership, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "gpt-public")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{TargetPlatforms: []string{PlatformOpenAI}, Matched: true}, openAIOwnership)
+	require.Equal(t, CompositeModelOwnership{TargetPlatform: PlatformOpenAI, Matched: true, RequiredClaimStrength: CompositeClaimExplicit}, openAIOwnership)
 }
 
-// Scenario: 通配符和空映射不声明所有权
-func TestResolveCompositeModelOwnershipRequiresNonEmptyExactMappings(t *testing.T) {
+// Scenario: 通配映射按既有通配语义声明；映射目标为空的别名不构成声明；
+// 精确声明平台不被其他平台的通配 catch-all 冒领（声明强度分层）。
+func TestResolveCompositeModelOwnershipHonorsWildcardMappings(t *testing.T) {
 	groupID := int64(7)
-	repo := &compositeOwnershipAccountRepo{
-		accounts: []Account{
-			{
-				ID:       1,
-				Platform: PlatformOpenAI,
-				Credentials: map[string]any{
-					"model_mapping": map[string]any{"*": "gpt-5", "gpt-*": "gpt-5", "empty-alias": ""},
-				},
-			},
-			{
-				ID:       2,
-				Platform: PlatformGrok,
-				Credentials: map[string]any{
-					"model_mapping": map[string]any{"grok-public": "grok-4"},
-				},
-			},
+	openAIAccount := Account{
+		ID:       1,
+		Platform: PlatformOpenAI,
+		Credentials: map[string]any{
+			"model_mapping": map[string]any{"*": "gpt-5", "gpt-*": "gpt-5", "empty-alias": ""},
 		},
 	}
+	grokAccount := Account{
+		ID:       2,
+		Platform: PlatformGrok,
+		Credentials: map[string]any{
+			"model_mapping": map[string]any{"grok-public": "grok-4"},
+		},
+	}
+	repo := &compositeOwnershipAccountRepo{accounts: []Account{openAIAccount, grokAccount}}
 	svc := &GatewayService{accountRepo: repo}
 
-	for _, model := range []string{"gpt-5", "empty-alias", "unknown-alias"} {
+	// 完全无强声明时才回退通配命中平台：gpt-5 / unknown-alias 仅 openai 通配命中。
+	for _, model := range []string{"gpt-5", "unknown-alias"} {
 		ownership, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, model)
 		require.NoError(t, err)
-		require.Equal(t, CompositeModelOwnership{}, ownership, "model=%s", model)
+		require.Equal(t, CompositeModelOwnership{TargetPlatform: PlatformOpenAI, Matched: true, RequiredClaimStrength: CompositeClaimWildcard}, ownership, "model=%s", model)
 	}
 
-	ownership, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "grok-public")
+	// 映射目标为空的条目不构成声明，也无其他平台可声明。
+	ownership, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "empty-alias")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{TargetPlatforms: []string{PlatformGrok}, Matched: true}, ownership)
+	require.Equal(t, CompositeModelOwnership{}, ownership)
+
+	// grok 精确声明为强声明：openai 的 "*" 通配（弱声明）不与之混池，
+	// 否则 grok 请求会被改写成 gpt-5（回归）。
+	ownership, err = svc.resolveCompositeModelOwnership(context.Background(), groupID, "grok-public")
+	require.NoError(t, err)
+	require.Equal(t, CompositeModelOwnership{TargetPlatform: PlatformGrok, Matched: true, RequiredClaimStrength: CompositeClaimExplicit}, ownership)
 }
 
 // Scenario: 同平台多账号共享别名 = 单平台所有权；同族多平台别名 = 平台集合
@@ -98,11 +110,15 @@ func TestResolveCompositeModelOwnershipAllowsSamePlatformAndReturnsCrossPlatform
 
 	samePlatform, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "shared-openai")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{TargetPlatforms: []string{PlatformOpenAI}, Matched: true}, samePlatform)
+	require.Equal(t, CompositeModelOwnership{TargetPlatform: PlatformOpenAI, Matched: true, RequiredClaimStrength: CompositeClaimExplicit}, samePlatform)
 
-	multiPlatform, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "ambiguous")
+	// 跨平台同名别名：返回稳定候选池（去重升序），不再是裸 Ambiguous。
+	ambiguous, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "ambiguous")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{TargetPlatforms: []string{PlatformDeepseek, PlatformOpenAI}, Matched: true}, multiPlatform)
+	require.True(t, ambiguous.Matched)
+	require.False(t, ambiguous.Ambiguous)
+	require.Empty(t, ambiguous.TargetPlatform)
+	require.Equal(t, []string{PlatformDeepseek, PlatformOpenAI}, ambiguous.CandidatePlatforms)
 }
 
 // Scenario: 只有 OpenAI 网关族的 OAuth 声明方会被标记（API Key 上游可能兼容多协议，
@@ -121,17 +137,32 @@ func TestResolveCompositeModelOwnershipFlagsOpenAIGatewayOAuthClaimants(t *testi
 	}
 	svc := &GatewayService{accountRepo: repo}
 
+	// composite 归属模型下跨平台声明返回稳定候选池（去重升序）而非裸 Ambiguous；
+	// 只有 OpenAI 网关族的 OAuth 声明方会被标记 OpenAIGatewayOAuthClaimed。
 	withOAuth, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "gpt-6-astra")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{Ambiguous: true, OpenAIGatewayOAuthClaimed: true}, withOAuth)
+	require.Equal(t, CompositeModelOwnership{
+		Matched:                   true,
+		CandidatePlatforms:        []string{PlatformDeepseek, PlatformOpenAI},
+		RequiredClaimStrength:     CompositeClaimExplicit,
+		OpenAIGatewayOAuthClaimed: true,
+	}, withOAuth)
 
 	apiKeyOnly, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "apikey-only")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{Ambiguous: true}, apiKeyOnly)
+	require.Equal(t, CompositeModelOwnership{
+		Matched:               true,
+		CandidatePlatforms:    []string{PlatformDeepseek, PlatformOpenAI},
+		RequiredClaimStrength: CompositeClaimExplicit,
+	}, apiKeyOnly)
 
 	anthropicFamily, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, "claude-opus-4-8")
 	require.NoError(t, err)
-	require.Equal(t, CompositeModelOwnership{Ambiguous: true}, anthropicFamily)
+	require.Equal(t, CompositeModelOwnership{
+		Matched:               true,
+		CandidatePlatforms:    []string{PlatformAnthropic, PlatformAntigravity},
+		RequiredClaimStrength: CompositeClaimExplicit,
+	}, anthropicFamily)
 }
 
 func TestNewGatewayServiceWiresCompositeModelOwnershipResolver(t *testing.T) {
@@ -220,6 +251,41 @@ func TestDetectModelPlatform(t *testing.T) {
 		{name: "unknown k31 suffix", model: "k3.1-pro-preview", ok: false},
 		{name: "unknown k3 alias", model: "k3-preview", ok: false},
 		{name: "unknown", model: "llama-4-maverick", ok: false},
+		// --- 行为钉（设计决策，不是漏配）---
+		// DetectModelPlatform 刻意不加 ollama 分支（无 host 入参，ollama 转售
+		// gpt-oss/kimi-k2/glm/deepseek 家族与上方前缀规则直接冲突，按字面加
+		// 分支 = 静默错投）。以下用例钉住 ollama_cloud 默认目录
+		// （DefaultOllamaCloudModelIDs）中的典型模型名的当前返回：将来有人
+		// 「顺手加 ollama 分支」时这些用例会红灯，提示先回到该决策。
+		{
+			name:     "ollama-cloud resale gpt-oss pins to openai (intentional: no ollama branch)",
+			model:    "gpt-oss:120b",
+			platform: PlatformOpenAI,
+			ok:       true,
+		},
+		{
+			name:     "ollama-cloud resale glm pins to zhipu (intentional: no ollama branch)",
+			model:    "glm-5.3",
+			platform: PlatformZhipu,
+			ok:       true,
+		},
+		{
+			name:     "ollama-cloud resale kimi pins to kimi (intentional: no ollama branch)",
+			model:    "kimi-k2.6",
+			platform: PlatformKimi,
+			ok:       true,
+		},
+		{
+			name:     "ollama-cloud resale deepseek pins to deepseek (intentional: no ollama branch)",
+			model:    "deepseek-v4.1-flash",
+			platform: PlatformDeepseek,
+			ok:       true,
+		},
+		{
+			name:  "ollama-cloud qwen stays unmatched (intentional: fail closed)",
+			model: "qwen3.5:397b",
+			ok:    false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -253,7 +319,7 @@ func TestCompositeGroupSchedulerHasAllCanonicalPlatformBuckets(t *testing.T) {
 		platforms = append(platforms, platform)
 	}
 	require.ElementsMatch(t,
-		[]string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline, PlatformWorkbuddy, PlatformQoder, PlatformTrae},
+		[]string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline, PlatformOllamaCloud, PlatformWorkbuddy, PlatformQoder, PlatformTrae},
 		platforms,
 	)
 }
@@ -265,31 +331,36 @@ func TestCompositeConcretePlatformsIncludeCNProviders(t *testing.T) {
 	}
 }
 
-// Scenario: 多平台决策在账号选定后回填实际平台为单值 ctx
+// 组合路由准入：ollama_cloud 必须被视为具体请求平台，组合路由才能指向它
+// （迁移 239 已放宽 DB CHECK；代码侧缺这一条会出现「数据库允许、代码不放行」）。
+func TestCompositeConcretePlatformsIncludeOllamaCloud(t *testing.T) {
+	require.True(t, isConcreteRequestPlatform(PlatformOllamaCloud))
+	require.True(t, canCopyAccountsFromGroupPlatform(PlatformComposite, PlatformOllamaCloud))
+
+	route, err := compositeRouteFromInput(101, CompositeRouteInput{
+		PublicModel:    "qwen3-coder",
+		TargetPlatform: PlatformOllamaCloud,
+	})
+	require.NoError(t, err)
+	require.Equal(t, PlatformOllamaCloud, route.TargetPlatform)
+}
+
+// Scenario: 账号池决策在账号选定后回填实际平台为单值 ctx（二开保留语义）
 func TestContextWithSelectedAccountPlatformBackfillsActualPlatform(t *testing.T) {
-	multi := WithResolvedTargetPlatforms(context.Background(), []string{PlatformQoder, PlatformWorkbuddy})
-	apiKey := &APIKey{Group: &Group{Platform: PlatformComposite}}
-
-	// 回填前：QuotaPlatform 为空（composite 兜底），单值不存在
-	_, hasSingle := ResolvedTargetPlatformFromContext(multi)
-	require.False(t, hasSingle)
-	require.Empty(t, QuotaPlatform(multi, apiKey))
-
-	// 选中集合内账号：回填该账号平台，计费配额按实际平台计量
-	sel := &AccountSelectionResult{Account: &Account{ID: 1, Platform: PlatformWorkbuddy}}
-	backfilled := ContextWithSelectedAccountPlatform(multi, sel)
+	pool := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformQoder, PlatformWorkbuddy})
+	sel := &AccountSelectionResult{Account: &Account{ID: 1, Platform: PlatformQoder}}
+	backfilled := ContextWithSelectedAccountPlatform(pool, sel)
 	platform, ok := ResolvedTargetPlatformFromContext(backfilled)
 	require.True(t, ok)
-	require.Equal(t, PlatformWorkbuddy, platform)
-	require.Equal(t, PlatformWorkbuddy, QuotaPlatform(backfilled, apiKey))
+	require.Equal(t, PlatformQoder, platform)
+	// 原 ctx 不被改写：后续 attempt 仍看原候选池。
+	require.Len(t, CompositeCandidatePlatformsFromContext(pool), 2)
 
-	// 选中集合外账号（调度异常兜底）：不回填假归属
-	outOfSet := &AccountSelectionResult{Account: &Account{ID: 9, Platform: PlatformAnthropic}}
-	unchanged := ContextWithSelectedAccountPlatform(multi, outOfSet)
-	_, stillSingle := ResolvedTargetPlatformFromContext(unchanged)
-	require.False(t, stillSingle)
+	outOfPool := &AccountSelectionResult{Account: &Account{ID: 2, Platform: PlatformOpenAI}}
+	unchanged := ContextWithSelectedAccountPlatform(pool, outOfPool)
+	_, ok = ResolvedTargetPlatformFromContext(unchanged)
+	require.False(t, ok, "池外账号不回填假归属")
 
-	// 非多平台路径（无集合 key）：不做任何事
 	plain := context.Background()
 	require.Equal(t, plain, ContextWithSelectedAccountPlatform(plain, sel))
 }

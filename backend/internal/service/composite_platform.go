@@ -36,36 +36,62 @@ func ResolvedTargetPlatformFromContext(ctx context.Context) (string, bool) {
 	return platform, true
 }
 
-// WithResolvedTargetPlatforms stores the same-gateway-family provider set
-// resolved for a composite multi-platform decision. The single-platform key
-// stays unset until an account is selected.
-func WithResolvedTargetPlatforms(ctx context.Context, platforms []string) context.Context {
-	normalized := NormalizeCompositePlatformSet(platforms)
-	if ctx == nil || len(normalized) < 2 {
+// normalizeCompositeCandidatePlatforms 归一化候选平台集合：去空白、去空项、
+// 去重并按升序排列；输入为空时返回 nil。池集合在写入 ctx / decision 前必须
+// 经过该函数，保证「稳定候选契约」:同一候选集在请求生命周期内表现一致。
+func normalizeCompositeCandidatePlatforms(platforms []string) []string {
+	normalized := make([]string, 0, len(platforms))
+	for _, platform := range platforms {
+		platform = strings.TrimSpace(platform)
+		if platform == "" {
+			continue
+		}
+		if slices.Contains(normalized, platform) {
+			continue
+		}
+		normalized = append(normalized, platform)
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	slices.Sort(normalized)
+	return normalized
+}
+
+// WithCompositeCandidatePlatforms 在 ctx 上携带 composite 多平台候选池。输入
+// 会被归一化（去重升序），存入 ctx 的是内部副本；空集合不写入。
+func WithCompositeCandidatePlatforms(ctx context.Context, platforms []string) context.Context {
+	if ctx == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, ctxkey.ResolvedTargetPlatforms, normalized)
+	normalized := normalizeCompositeCandidatePlatforms(platforms)
+	if len(normalized) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxkey.CompositeCandidatePlatforms, normalized)
 }
 
-// ResolvedTargetPlatformsFromContext returns the multi-platform provider set
-// for the current request, if a composite decision resolved to more than one
-// platform.
-func ResolvedTargetPlatformsFromContext(ctx context.Context) ([]string, bool) {
+// CompositeCandidatePlatformsFromContext 返回当前请求的候选池快照（去重升序）。
+// 返回值为副本，调用方修改不会影响 ctx；未携带池时返回 nil。
+func CompositeCandidatePlatformsFromContext(ctx context.Context) []string {
 	if ctx == nil {
-		return nil, false
+		return nil
 	}
-	platforms, ok := ctx.Value(ctxkey.ResolvedTargetPlatforms).([]string)
-	if !ok || len(platforms) < 2 {
-		return nil, false
+	platforms, ok := ctx.Value(ctxkey.CompositeCandidatePlatforms).([]string)
+	if !ok || len(platforms) == 0 {
+		return nil
 	}
-	return platforms, true
+	return slices.Clone(platforms)
 }
 
-// ContextWithSelectedAccountPlatform 在复合分组多平台决策下，把选号结果中
+// ContextWithSelectedAccountPlatform 在 composite 候选池决策下，把选号结果中
 // 账号的实际平台回填为单值 ResolvedTargetPlatform，使计费配额（QuotaPlatform）、
 // 渠道费率（channelLookupPlatform）、ops 平台归因等单值消费者无需感知集合。
-// 仅当 ctx 处于「多平台集合且无单值」状态时写入；failover 换号后每次重选重调，
-// 天然 per-attempt 正确。单平台路径（无集合 key）不做任何事。
+// 仅当 ctx 处于「候选池且无单值」状态时写入；failover 换号后每次重选重调，
+// 天然 per-attempt 正确。单平台路径（无候选池 key）不做任何事。
+//
+// 与上游 compositePoolAttemptContext 语义一致（都只在无 resolved 时按选中账号
+// 派生单值 ctx）；二开在 handler 准入期也调用本函数，故保留导出封装。
 func ContextWithSelectedAccountPlatform(ctx context.Context, sel *AccountSelectionResult) context.Context {
 	if ctx == nil || sel == nil || sel.Account == nil {
 		return ctx
@@ -73,11 +99,11 @@ func ContextWithSelectedAccountPlatform(ctx context.Context, sel *AccountSelecti
 	if _, hasSingle := ResolvedTargetPlatformFromContext(ctx); hasSingle {
 		return ctx
 	}
-	platforms, multi := ResolvedTargetPlatformsFromContext(ctx)
-	if !multi {
+	candidates := CompositeCandidatePlatformsFromContext(ctx)
+	if len(candidates) == 0 {
 		return ctx
 	}
-	if !slices.Contains(platforms, sel.Account.Platform) {
+	if !slices.Contains(candidates, sel.Account.Platform) {
 		// 调度层异常兜底：选中账号不在候选集合内时不回填假归属。
 		return ctx
 	}
@@ -110,8 +136,8 @@ func NormalizeCompositePlatformSet(platforms []string) []string {
 
 // CompositePlatformsShareGatewayFamily reports whether every platform in the
 // set is served by the same gateway family (domain.UsesOpenAIGateway binary
-// split). Ownership that spans families stays fail-closed because a single
-// request can only enter one gateway handler chain.
+// split). 二开保留该谓词供调度层判断同族合并池（上游池架构允许跨族，但
+// 二开在部分链路仍按同族收口）。
 func CompositePlatformsShareGatewayFamily(platforms []string) bool {
 	if len(platforms) <= 1 {
 		return true
@@ -129,13 +155,20 @@ func WithCompositeRouteDecision(ctx context.Context, decision CompositeRouteDeci
 	if ctx == nil || !decision.Matched {
 		return ctx
 	}
-	// 多平台决策：写集合、不写单值（避免下游读到假平台）；账号选定后由
-	// ContextWithSelectedAccountPlatform 回填实际平台为单值。
-	if len(decision.TargetPlatforms) > 1 {
-		ctx = WithResolvedTargetPlatforms(ctx, decision.TargetPlatforms)
-	} else {
-		ctx = WithResolvedTargetPlatform(ctx, decision.TargetPlatform)
+	if isCompositePoolDecision(decision) {
+		// pool 决策：只携带候选集合与公开模型/来源，不写 ResolvedTargetPlatform /
+		// ResolvedUpstreamModel——最终平台由 selector 选定，选号/重试期间不得被
+		// 单一账号平台覆盖，池请求也不改写 body 模型。
+		ctx = WithCompositeCandidatePlatforms(ctx, decision.CandidatePlatforms)
+		if model := strings.TrimSpace(decision.PublicModel); model != "" {
+			ctx = context.WithValue(ctx, ctxkey.RequestedPublicModel, model)
+		}
+		if source := strings.TrimSpace(decision.Source); source != "" {
+			ctx = context.WithValue(ctx, ctxkey.CompositeRouteSource, source)
+		}
+		return withCompositeRequiredClaimStrength(ctx, decision.RequiredClaimStrength)
 	}
+	ctx = WithResolvedTargetPlatform(ctx, decision.TargetPlatform)
 	if model := strings.TrimSpace(decision.UpstreamModel); model != "" {
 		ctx = context.WithValue(ctx, ctxkey.ResolvedUpstreamModel, model)
 	}
@@ -145,6 +178,29 @@ func WithCompositeRouteDecision(ctx context.Context, decision CompositeRouteDeci
 	if source := strings.TrimSpace(decision.Source); source != "" {
 		ctx = context.WithValue(ctx, ctxkey.CompositeRouteSource, source)
 	}
+	return withCompositeRequiredClaimStrength(ctx, decision.RequiredClaimStrength)
+}
+
+func withCompositeRequiredClaimStrength(ctx context.Context, strength CompositeClaimStrength) context.Context {
+	if strength <= CompositeClaimNone {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxkey.CompositeRequiredClaimStrength, strength)
+}
+
+// WithoutCompositeRouteContext 清除请求切换到兜底/降级分组前残留的原分组 composite
+// 路由与候选池上下文，避免非 composite 兜底分组误继承原分组的候选池或目标平台。
+func WithoutCompositeRouteContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	ctx = context.WithValue(ctx, ctxkey.ResolvedTargetPlatform, "")
+	ctx = context.WithValue(ctx, ctxkey.ResolvedUpstreamModel, "")
+	ctx = context.WithValue(ctx, ctxkey.RequestedPublicModel, "")
+	ctx = context.WithValue(ctx, ctxkey.CompositeRouteSource, "")
+	ctx = context.WithValue(ctx, ctxkey.CompositeRequiredClaimStrength, CompositeClaimNone)
+	ctx = context.WithValue(ctx, ctxkey.CompositeCandidatePlatforms, ([]string)(nil))
+	ctx = context.WithValue(ctx, compositePoolDeniedPlatformsKey{}, ([]string)(nil))
 	return ctx
 }
 
@@ -226,6 +282,12 @@ func CompositeRouteSourceFromContext(ctx context.Context) (string, bool) {
 // DetectModelPlatform maps common public model IDs to the concrete provider
 // platform used by sub2api. It intentionally returns false for ambiguous model
 // names so composite groups fail closed instead of guessing.
+//
+// ollama_cloud（与 opencode_go 同理）刻意不在本表：本函数只有模型名入参、没有
+// host 入参，而 ollama 转售的模型家族（gpt-oss / kimi-k2 / glm / deepseek /
+// qwen）与上方前缀规则直接冲突（如 gpt- 已映射 openai）——在这里加 ollama
+// 分支等于按名字前缀静默错投。ollama_cloud 进入 composite 只走显式 route 与
+// ownership resolver（账号目录），不要给本函数加 ollama 分支。
 func DetectModelPlatform(model string) (string, bool) {
 	normalized := strings.ToLower(strings.TrimSpace(model))
 	if normalized == "" {
@@ -336,23 +398,21 @@ func (s *GatewayService) resolveCompositeRouteDecision(ctx context.Context, grou
 			Endpoint:       normalizeCompositeRouteEndpoint(endpoint),
 		}, true, nil
 	}
-	if platforms, ok := ResolvedTargetPlatformsFromContext(ctx); ok {
-		upstreamModel := requestedModel
-		if resolvedModel, modelOK := ResolvedUpstreamModelFromContext(ctx); modelOK {
-			upstreamModel = resolvedModel
-		}
-		source := CompositeRouteSourceDetector
-		if resolvedSource, sourceOK := CompositeRouteSourceFromContext(ctx); sourceOK {
+	// 已解析的池决策优先于重新解析：避免因 TargetPlatform 为空被误报 unknown
+	// 或折叠成 detector 单平台。显式 pin（ResolvedTargetPlatform）仍优先于池，
+	// 保持既有 single 行为（如 gemini 端点 fallback pin）。
+	if candidates := CompositeCandidatePlatformsFromContext(ctx); len(candidates) > 0 {
+		source := CompositeRouteSourceAccountPool
+		if resolvedSource, sourceOK := CompositeRouteSourceFromContext(ctx); sourceOK && resolvedSource != "" {
 			source = resolvedSource
 		}
 		return CompositeRouteDecision{
-			Matched:         true,
-			Source:          source,
-			GroupID:         group.ID,
-			PublicModel:     requestedModel,
-			TargetPlatforms: platforms,
-			UpstreamModel:   upstreamModel,
-			Endpoint:        normalizeCompositeRouteEndpoint(endpoint),
+			Matched:            true,
+			Source:             source,
+			GroupID:            group.ID,
+			PublicModel:        requestedModel,
+			CandidatePlatforms: candidates,
+			Endpoint:           normalizeCompositeRouteEndpoint(endpoint),
 		}, true, nil
 	}
 	decision, err := s.compositeResolver.Resolve(ctx, group.ID, requestedModel, endpoint)

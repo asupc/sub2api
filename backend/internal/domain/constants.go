@@ -38,6 +38,8 @@ const (
 	// PlatformCline 是 Cline API（多模型聚合，OpenAI 兼容 Chat Completions；按量积分计费，
 	// 另有 ClinePass 订阅）。
 	PlatformCline = "cline"
+	// PlatformOllamaCloud 是 Ollama Cloud 订阅制聚合上游（多协议 API Key 网关）。
+	PlatformOllamaCloud = "ollama_cloud"
 	// 二开新增平台（源码级集成，协议实现见 internal/pkg/<platform>/）：
 	// 上游分别为腾讯 CodeBuddy / 阿里 Qoder / Trae，账号凭据均为 OAuth 设备流获取，
 	// 经 OpenAI 网关族转发，客户端协议（Anthropic/OpenAI/Responses）由网关统一转换。
@@ -49,11 +51,17 @@ const (
 
 // Account mode constants 区分国产供应商的「按量付费（余额）」与「Coding Plan」两种接入方式。
 // 存储于 credentials["account_mode"]，决定 base_url 预设与额度监控方式。
+// ollama_cloud 的两代额度语义同存于此键：legacy 是 5h/7d 滚动窗口（与 Go 订阅同类，
+// 受阈值停调保护）；credits 是 2026-08-31 新定价后的月度美元信用池（无滚动窗口，
+// 用完不硬停，不走阈值停调）。
 const (
 	AccountModePayG   = "payg"   // 按量付费：消耗余额，做余额检测冷却
 	AccountModeCoding = "coding" // Coding Plan：滚动用量窗口冷却（5h / weekly）
 	AccountModeZen    = "zen"    // OpenCode Zen：按量付费，https://opencode.ai/zen/v1
 	AccountModeGo     = "go"     // OpenCode Go：订阅额度窗口，https://opencode.ai/zen/go/v1
+
+	AccountModeOllamaLegacy  = "ollama_legacy"  // Ollama Cloud legacy：5h / 7d 滚动窗口
+	AccountModeOllamaCredits = "ollama_credits" // Ollama Cloud 月度美元信用池
 )
 
 // API protocol constants 国产供应商的上游 API 协议维度。存储于

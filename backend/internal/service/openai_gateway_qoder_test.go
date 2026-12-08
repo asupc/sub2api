@@ -100,9 +100,9 @@ func TestCCPlatformQoderHeartbeatBeforeFailure(t *testing.T) {
 				case "chat/completions":
 					_, err = svc.streamRawChatCompletions(c, resp, account, "m", "m", "m", nil, nil, time.Now(), 1)
 				case "messages":
-					_, err = svc.streamChatCompletionsAsAnthropic(c, resp, "m", "m", "m", nil, nil, time.Now(), account)
+					_, err = svc.streamChatCompletionsAsAnthropic(c, resp, account, "m", "m", "m", nil, nil, time.Now())
 				case "responses":
-					_, err = svc.streamChatCompletionsAsResponses(c, resp, "m", nil, nil, false, nil, "m", "m", nil, nil, time.Now(), account)
+					_, err = svc.streamChatCompletionsAsResponses(c, resp, account, "m", nil, nil, false, nil, "m", "m", nil, nil, time.Now())
 				}
 				_ = resp.Body.Close()
 				var failure *CCPlatformError

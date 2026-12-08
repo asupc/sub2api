@@ -24,17 +24,27 @@ const (
 	CompositeRouteSourceExplicit = "route"
 	CompositeRouteSourceDetector = "detector"
 	CompositeRouteSourceAccount  = "account_model"
+	// CompositeRouteSourceAccountPool 标识「同一公开模型由多个平台同时提供」的
+	// 稳定候选池决策：Matched=true 且 TargetPlatform 为空，CandidatePlatforms
+	// 列出去重升序后的参与平台，最终平台由统一 OpenAI 兼容 selector 按既有
+	// priority/load/sticky 选定，池决策不改写请求体模型。
+	CompositeRouteSourceAccountPool = "account_pool"
 )
 
-// CompositeModelOwnership identifies the concrete providers that expose a
-// public model through account-level exact mappings. TargetPlatforms is
-// deduplicated and sorted; len >= 1 implies Matched. Same-gateway-family
-// multi-platform ownership is schedulable (unified pool); cross-family
-// ownership stays fail-closed at the resolver.
+// CompositeModelOwnership identifies the concrete provider that exposes a
+// public model through an account-level exact mapping.
+//
+// TargetPlatform 非空表示 single 决策（既有语义不变）；CandidatePlatforms 非空
+// （去重升序）表示多平台候选池，此时 Matched=true 且 TargetPlatform/Ambiguous
+// 均为空值语义。旧调用方（mock/stub）只设置单平台字段时行为保持兼容。
 type CompositeModelOwnership struct {
-	TargetPlatforms []string
-	Matched         bool
-	Ambiguous       bool
+	TargetPlatform     string
+	Matched            bool
+	Ambiguous          bool
+	CandidatePlatforms []string
+	// RequiredClaimStrength 是构成归属时采用的声明层级：存在强声明平台时为
+	// CompositeClaimExplicit，否则为 CompositeClaimWildcard。
+	RequiredClaimStrength CompositeClaimStrength
 	// OpenAIGatewayOAuthClaimed 表示声明方中含 OpenAI 网关族平台的 OAuth /
 	// setup-token 凭据。歧义请求无法解析平台，会落到默认的 Anthropic 网关
 	// handler：Anthropic / Gemini / Antigravity 的 OAuth 在那里有原生或兼容
@@ -42,16 +52,20 @@ type CompositeModelOwnership struct {
 	OpenAIGatewayOAuthClaimed bool
 }
 
-// SinglePlatform returns the sole platform when ownership resolved to
-// exactly one platform.
-func (o CompositeModelOwnership) SinglePlatform() (string, bool) {
-	if len(o.TargetPlatforms) != 1 {
-		return "", false
-	}
-	return o.TargetPlatforms[0], true
-}
-
 type CompositeModelOwnershipResolver func(context.Context, int64, string) (CompositeModelOwnership, error)
+
+// SinglePlatform returns the sole platform when ownership resolved to exactly
+// one platform. 池形态（CandidatePlatforms>1）返回 false。二开旧调用方按单值
+// 读取归属时使用。
+func (o CompositeModelOwnership) SinglePlatform() (string, bool) {
+	if strings.TrimSpace(o.TargetPlatform) != "" {
+		return o.TargetPlatform, true
+	}
+	if len(o.CandidatePlatforms) == 1 {
+		return o.CandidatePlatforms[0], true
+	}
+	return "", false
+}
 
 var (
 	ErrCompositeRouteNotFound = infraerrors.NotFound("COMPOSITE_ROUTE_NOT_FOUND", "composite route not found")
@@ -80,31 +94,33 @@ type CompositeRoutePreviewRequest struct {
 	Endpoint string `json:"endpoint"`
 }
 
+// CompositeRouteDecision 描述 composite 分组对一次请求的解析结果。
+//
+// 两种互斥形态：
+//   - single：TargetPlatform 非空（既有字段语义完全不变）；
+//   - pool：Source=CompositeRouteSourceAccountPool，TargetPlatform/UpstreamModel
+//     为空，CandidatePlatforms 为去重升序的候选平台集合。pool 不改写请求体模型，
+//     最终平台交由统一 OpenAI 兼容 selector 选择。
 type CompositeRouteDecision struct {
-	Matched        bool                 `json:"matched"`
-	Source         string               `json:"source"`
-	GroupID        int64                `json:"group_id"`
-	PublicModel    string               `json:"public_model"`
-	TargetPlatform string               `json:"target_platform"`
-	// TargetPlatforms 仅在同族多平台所有权决策时填充（排序去重）；此时
-	// TargetPlatform 留空，单平台消费者不读该字段。单平台决策（显式路由/
-	// 探测器/唯一所有权）只填 TargetPlatform。
-	TargetPlatforms []string             `json:"target_platforms,omitempty"`
-	UpstreamModel   string               `json:"upstream_model"`
-	Endpoint        string               `json:"endpoint"`
-	Route           *CompositeModelRoute `json:"route,omitempty"`
-	Reason          string               `json:"reason,omitempty"`
+	Matched            bool                 `json:"matched"`
+	Source             string               `json:"source"`
+	GroupID            int64                `json:"group_id"`
+	PublicModel        string               `json:"public_model"`
+	TargetPlatform     string               `json:"target_platform"`
+	UpstreamModel      string               `json:"upstream_model"`
+	Endpoint           string               `json:"endpoint"`
+	CandidatePlatforms []string             `json:"candidate_platforms,omitempty"`
+	Route              *CompositeModelRoute `json:"route,omitempty"`
+	Reason             string               `json:"reason,omitempty"`
+	// RequiredClaimStrength 仅账号归属决策携带：选号时账号对公开模型的声明须达到
+	// 该层级（见 CompositeAccountMeetsClaimTier）。
+	RequiredClaimStrength CompositeClaimStrength `json:"-"`
 }
 
-// SingleTargetPlatform 返回决策的唯一目标平台；多平台决策返回 false。
-func (d CompositeRouteDecision) SingleTargetPlatform() (string, bool) {
-	if d.TargetPlatform != "" {
-		return d.TargetPlatform, true
-	}
-	if len(d.TargetPlatforms) == 1 {
-		return d.TargetPlatforms[0], true
-	}
-	return "", false
+// isCompositePoolDecision reports whether the decision carries a multi-platform
+// candidate pool (as opposed to a single concrete target platform).
+func isCompositePoolDecision(decision CompositeRouteDecision) bool {
+	return strings.TrimSpace(decision.TargetPlatform) == "" && len(decision.CandidatePlatforms) > 0
 }
 
 type CompositeRouteInput struct {

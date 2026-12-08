@@ -21,10 +21,11 @@ const (
 	forbiddenTypeForbidden  = "forbidden"
 
 	// 机器可读的错误码
-	errorCodeForbidden       = "forbidden"
-	errorCodeUnauthenticated = "unauthenticated"
-	errorCodeRateLimited     = "rate_limited"
-	errorCodeNetworkError    = "network_error"
+	errorCodeForbidden          = "forbidden"
+	errorCodeUnauthenticated    = "unauthenticated"
+	errorCodeAccessTokenExpired = "access_token_expired"
+	errorCodeRateLimited        = "rate_limited"
+	errorCodeNetworkError       = "network_error"
 
 	// Antigravity 额度组的稳定 key（上游 displayName 可读性差且可能变化）
 	antigravityQuotaGroupGemini    = "gemini"

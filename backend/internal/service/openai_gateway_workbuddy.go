@@ -434,7 +434,7 @@ func (s *OpenAIGatewayService) wrapWorkbuddyChatResponse(resp *http.Response, st
 		return nil
 	}
 	agg := newWorkbuddyChunkAggregator(model)
-	scan := s.scanCCStream(nil, resp, "openai chat workbuddy aggregate", resp.Header.Get("x-request-id"), time.Now(), true, nil, agg.Observe)
+	scan := s.scanCCStream(nil, resp, nil, model, "openai chat workbuddy aggregate", resp.Header.Get("x-request-id"), time.Now(), true, nil, agg.Observe)
 	if scan.Err != nil {
 		return fmt.Errorf("workbuddy aggregate stream read: %w", scan.Err)
 	}

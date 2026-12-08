@@ -48,6 +48,8 @@ var platformList = []PlatformSpec{
 	{ID: PlatformTypeSafe, DisplayName: "TypeSafe / Jev", Gateway: PlatformGatewayAnthropic, LiteLLMProvider: "typesafe"},
 	{ID: PlatformCommandCode, DisplayName: "Command Code", Gateway: PlatformGatewayOpenAI},
 	{ID: PlatformCline, DisplayName: "Cline", Gateway: PlatformGatewayOpenAI},
+	// Ollama Cloud 定价目录没有 ollama 条目，LiteLLMProvider 留空（不支持从定价目录同步模型）。
+	{ID: PlatformOllamaCloud, DisplayName: "Ollama Cloud", Gateway: PlatformGatewayOpenAI},
 	// 二开新增：源码级集成的三方平台（协议实现 internal/pkg/<platform>/）。
 	// 上游均为私有协议或专属端点，经 OpenAI 网关族接入；不登记 LiteLLMProvider
 	// （定价目录无对应条目，模型计费由管理员在定价配置中手工维护）。

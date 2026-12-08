@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"sort"
 	"strings"
 
@@ -139,33 +138,23 @@ func (r *CompositeRouteResolver) Resolve(ctx context.Context, groupID int64, mod
 			if _, detectable := DetectModelPlatform(model); !detectable {
 				return decision, fmt.Errorf("resolve account model ownership: %w", err)
 			}
-		} else if len(ownership.TargetPlatforms) > 1 {
-			// 多平台所有权：同族合并为统一调度池；跨族保持 fail-closed（一条
-			// 请求只能进一条网关协议链，无法跨族负载均衡），日志提示配显式
-			// 路由钉住平台。
-			platforms := ownership.TargetPlatforms
-			if !allConcreteRequestPlatforms(platforms) {
-				decision.Reason = "account model ownership has no concrete target platform"
-				return decision, nil
-			}
-			if CompositePlatformsShareGatewayFamily(platforms) {
-				return CompositeRouteDecision{
-					Matched:         true,
-					Source:          CompositeRouteSourceAccount,
-					GroupID:         groupID,
-					PublicModel:     model,
-					TargetPlatforms: platforms,
-					UpstreamModel:   model,
-					Endpoint:        endpoint,
-				}, nil
-			}
-			slog.Warn("composite_model_ownership_cross_family",
-				"group_id", groupID,
-				"model", model,
-				"platforms", strings.Join(platforms, ","))
-			decision.Reason = "model is exposed by multiple provider platforms across gateway families; configure an explicit composite route to pin one platform"
-			return decision, nil
+		} else if len(normalizeCompositeCandidatePlatforms(ownership.CandidatePlatforms)) > 1 {
+			// 稳定候选池：同一公开模型由多个平台同时提供。上游池架构允许跨族
+			// 候选（handler 层按池的族归属分发），因此不再在 resolver 做同族
+			// 门控；Matched=true 且 TargetPlatform 为空，不回退 detector、也不在
+			// 此猜单平台，选择期由统一 selector 按既有 priority/load/sticky 决定。
+			return CompositeRouteDecision{
+				Matched:               true,
+				Source:                CompositeRouteSourceAccountPool,
+				GroupID:               groupID,
+				PublicModel:           model,
+				CandidatePlatforms:    normalizeCompositeCandidatePlatforms(ownership.CandidatePlatforms),
+				Endpoint:              endpoint,
+				RequiredClaimStrength: ownership.RequiredClaimStrength,
+			}, nil
 		} else if ownership.Ambiguous {
+			// 旧形态保护：Ambiguous=true 但未携带候选集合（老 mock / 异常输入）
+			// 仍明确失败，不伪造 pool，也不让 detector 猜单平台。
 			decision.Reason = CompositeRouteReasonAmbiguous
 			// 未解析平台时 handler 会按模型前缀猜测平台；仅对 OpenAI 网关 OAuth /
 			// setup-token 凭据才可能通过猜测进入 OpenAI handler，默认落 Anthropic handler
@@ -182,13 +171,14 @@ func (r *CompositeRouteResolver) Resolve(ctx context.Context, groupID int64, mod
 				return decision, nil
 			}
 			return CompositeRouteDecision{
-				Matched:        true,
-				Source:         CompositeRouteSourceAccount,
-				GroupID:        groupID,
-				PublicModel:    model,
-				TargetPlatform: platform,
-				UpstreamModel:  model,
-				Endpoint:       endpoint,
+				Matched:               true,
+				Source:                CompositeRouteSourceAccount,
+				GroupID:               groupID,
+				PublicModel:           model,
+				TargetPlatform:        platform,
+				UpstreamModel:         model,
+				Endpoint:              endpoint,
+				RequiredClaimStrength: ownership.RequiredClaimStrength,
 			}, nil
 		}
 	}

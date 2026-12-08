@@ -166,19 +166,27 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 		return ""
 	}
 
-	sessionID := explicitOpenAIRequestSessionID(c, body)
-	if sessionID == "" && len(body) > 0 {
-		sessionID = deriveOpenAIContentSessionSeed(body)
+	isGrok := isGrokRequestContext(c)
+	sessionID := explicitOpenAIHeaderSessionID(c)
+	if sessionID == "" && isGrok {
+		sessionID = strings.TrimSpace(c.GetHeader(grokConversationIDHeader))
 	}
-	if sessionID == "" {
+	if sessionID != "" {
+		if isGrok {
+			sessionID = grokStickyAffinitySeed(sessionID, body)
+		}
+		currentHash, legacyHash := deriveOpenAISessionHashes(sessionID)
+		attachOpenAILegacySessionHashToGin(c, legacyHash)
+		return currentHash
+	}
+	if len(body) == 0 {
 		return ""
 	}
 
-	if isGrokRequestContext(c) {
-		sessionID = grokStickyAffinitySeed(sessionID, body)
+	currentHash, legacyHash := deriveOpenAIBodySessionHashes(body, isGrok)
+	if currentHash == "" {
+		return ""
 	}
-
-	currentHash, legacyHash := deriveOpenAISessionHashes(sessionID)
 	attachOpenAILegacySessionHashToGin(c, legacyHash)
 	return currentHash
 }
@@ -255,14 +263,107 @@ func (s *OpenAIGatewayService) SelectAccountForModel(ctx context.Context, groupI
 
 // SelectAccountForModelWithExclusions selects an account supporting the requested model while excluding specified accounts.
 // SelectAccountForModelWithExclusions 选择支持指定模型的账号，同时排除指定的账号。
+// openAIPlatformConstraint 是 OpenAI 调度链的平台约束（二开保留）：单值为具体
+// 平台；复合分组多平台统一调度为候选集合。账号平台与集合成员直接比对。
+type openAIPlatformConstraint struct {
+	platforms []string
+}
+
+func newOpenAIPlatformConstraint(platforms ...string) openAIPlatformConstraint {
+	normalized := make([]string, 0, len(platforms))
+	for _, platform := range platforms {
+		platform = strings.TrimSpace(platform)
+		if platform == "" {
+			continue
+		}
+		normalized = append(normalized, NormalizeOpenAICompatiblePlatform(platform))
+	}
+	return openAIPlatformConstraint{platforms: NormalizeCompositePlatformSet(normalized)}
+}
+
+func (c openAIPlatformConstraint) matches(account *Account) bool {
+	if account == nil || len(c.platforms) == 0 {
+		return false
+	}
+	for _, platform := range c.platforms {
+		if account.Platform == platform {
+			return true
+		}
+	}
+	return false
+}
+
+func (c openAIPlatformConstraint) single() string {
+	if len(c.platforms) == 1 {
+		return c.platforms[0]
+	}
+	return ""
+}
+
+func (c openAIPlatformConstraint) contains(platform string) bool {
+	for _, candidate := range c.platforms {
+		if candidate == platform {
+			return true
+		}
+	}
+	return false
+}
+
+func (c openAIPlatformConstraint) includesOpenAI() bool {
+	return c.contains(PlatformOpenAI)
+}
+
+func (c openAIPlatformConstraint) label() string {
+	if len(c.platforms) == 0 {
+		return ""
+	}
+	if len(c.platforms) == 1 {
+		return c.platforms[0]
+	}
+	return strings.Join(c.platforms, "|")
+}
+
+// listSchedulableAccountsForConstraint 逐平台查询可调度账号并按 ID 合并去重。
+func (s *OpenAIGatewayService) listSchedulableAccountsForConstraint(ctx context.Context, groupID *int64, platform openAIPlatformConstraint) ([]Account, error) {
+	if len(platform.platforms) <= 1 {
+		single := ""
+		if len(platform.platforms) == 1 {
+			single = platform.platforms[0]
+		}
+		return s.listSchedulableAccounts(ctx, groupID, single)
+	}
+	merged := make([]Account, 0)
+	seen := make(map[int64]struct{})
+	var firstErr error
+	for _, member := range platform.platforms {
+		accounts, err := s.listSchedulableAccounts(ctx, groupID, member)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, account := range accounts {
+			if _, dup := seen[account.ID]; dup {
+				continue
+			}
+			seen[account.ID] = struct{}{}
+			merged = append(merged, account)
+		}
+	}
+	if len(merged) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return merged, nil
+}
+
 func (s *OpenAIGatewayService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
-	return s.selectAccountForModelWithExclusions(s.withOpenAIQuotaAutoPauseContext(ctx), groupID, newOpenAIPlatformConstraint(PlatformOpenAI), sessionHash, requestedModel, excludedIDs, false, 0, "", false)
+	return s.selectAccountForModelWithExclusions(s.withOpenAIQuotaAutoPauseContext(ctx), groupID, PlatformOpenAI, sessionHash, requestedModel, excludedIDs, false, 0, "", false)
 }
 
 // SelectAccountForTokenCount selects an account for a non-billable token-count
 // request. It applies the normal platform, model, capability, and runtime
 // eligibility checks without acquiring or waiting for a generation slot.
-// platformOverride 的全部值构成候选平台集合（多平台统一调度语义）。
 func (s *OpenAIGatewayService) SelectAccountForTokenCount(
 	ctx context.Context,
 	groupID *int64,
@@ -273,13 +374,14 @@ func (s *OpenAIGatewayService) SelectAccountForTokenCount(
 ) (*Account, error) {
 	ctx = WithOpenAIProfitControlSuppressed(ctx)
 	ctx = s.withOpenAIQuotaAutoPauseContext(ctx)
-	if len(platformOverride) == 0 {
-		platformOverride = []string{PlatformOpenAI}
+	platform := PlatformOpenAI
+	if len(platformOverride) > 0 && strings.TrimSpace(platformOverride[0]) != "" {
+		platform = platformOverride[0]
 	}
 	return s.selectAccountForModelWithExclusions(
 		ctx,
 		groupID,
-		newOpenAIPlatformConstraint(platformOverride...),
+		platform,
 		sessionHash,
 		requestedModel,
 		nil,
@@ -293,6 +395,8 @@ func (s *OpenAIGatewayService) SelectAccountForTokenCount(
 // NormalizeOpenAICompatiblePlatform 保留走 OpenAI 网关的平台（openai、grok 与多协议
 // API Key 供应商，见平台清单）的原值，其他值一律归一为 openai。调度器据此对账号与请求做精确平台匹配：
 // kimi 分组请求只命中 kimi 账号，语义与 openai/grok 一致。
+// Ollama Cloud 同样必须保留原值：归一为 openai 会让 ollama_cloud 分组去查
+// openai 候选桶，表现为静默空池。
 // （upstream 曾将本函数改为未导出 normalizeOpenAICompatiblePlatform，本分支的
 // handler 调度入口仍需导出，保持导出名。）
 func NormalizeOpenAICompatiblePlatform(platform string) string {
@@ -300,6 +404,85 @@ func NormalizeOpenAICompatiblePlatform(platform string) string {
 		return platform
 	}
 	return PlatformOpenAI
+}
+
+// ---- composite account_pool 契约接入点（增量2A） ----
+//
+// 池上下文与模型能力谓词的所有权在增量1（composite_platform.go /
+// composite_account_claims.go）：WithCompositeCandidatePlatforms /
+// CompositeCandidatePlatformsFromContext 携带 immutable 候选池，
+// CompositeAccountClaimsModel 是构池与选号共用的能力谓词。以下辅助函数直接调用
+// 契约函数：池请求（ctx 携带候选池）在 OpenAI 兼容族内做跨平台调度，无池请求
+// 行为与增量2A 之前一致。
+
+// openAICompositePoolActive 报告当前请求是否按「composite account_pool」调度。
+// 显式 force/单 target 路由（ctx 已带 ResolvedTargetPlatform，含 Gemini pin 语义）
+// 优先于池：resolved 平台不允许被池成员资格绕过；此时即使 ctx 残留候选池也按
+// 单平台旧行为调度，选号/重试不得写 resolved 把池缩小（池 immutable）。
+func openAICompositePoolActive(ctx context.Context) bool {
+	if _, resolved := ResolvedTargetPlatformFromContext(ctx); resolved {
+		return false
+	}
+	return len(CompositeCandidatePlatformsFromContext(ctx)) > 0
+}
+
+// openAICompositePoolAllowsAccount 判定账号是否属于本次请求的候选池。
+// 无池时恒为 false，调用方据此保持原平台相等门行为。
+func openAICompositePoolAllowsAccount(ctx context.Context, account *Account) bool {
+	if account == nil || !account.IsOpenAICompatible() {
+		return false
+	}
+	if compositePoolPlatformDenied(ctx, account.Platform) {
+		return false
+	}
+	for _, platform := range CompositeCandidatePlatformsFromContext(ctx) {
+		if platform == account.Platform {
+			return true
+		}
+	}
+	return false
+}
+
+// openAISchedulingPlatformMatchesAccount 是调度选号/sticky 的账号平台门：
+// 单平台请求保持原 NormalizeOpenAICompatiblePlatform 相等语义；
+// 池请求改为候选池成员校验（池 immutable，选号/重试不塌缩）。
+func openAISchedulingPlatformMatchesAccount(ctx context.Context, account *Account, platform string) bool {
+	if openAICompositePoolActive(ctx) {
+		return openAICompositePoolAllowsAccount(ctx, account)
+	}
+	return account != nil && account.Platform == NormalizeOpenAICompatiblePlatform(platform)
+}
+
+// openAISchedulingModelSupported 是选号/sticky 的模型能力门：
+// 池请求使用契约共享谓词（非空 mapping 精确/通配命中，空 mapping 仅 native
+// 平台命中），单平台请求保持 IsModelSupported 原语义。
+//
+// 选号期 passthrough 例外：passthrough 账号只替换认证、模型语义交由上游决定，
+// credentials 残留旧的非空 mapping 未命中时不得误踢出候选（#4936 语义在池路径
+// 的等价保留）。该例外仅在池成员资格已另行验证的「选号期」生效；构池/ownership
+// 谓词 CompositeAccountClaimsModel 保持严格——passthrough 不得据此在构建候选池
+// 时 claim 所有模型。
+//
+// requireCompact 透传给上游 supportsOpenAIRequestModel：GPT-5.5 退役判定按
+// compact 语义解析公开别名投影后的上游模型名。
+func openAISchedulingModelSupported(ctx context.Context, account *Account, requestedModel string, requireCompact bool) bool {
+	if account == nil || requestedModel == "" {
+		return true
+	}
+	claimModel := requestedModel
+	if openAICompositePoolActive(ctx) {
+		if publicModel, ok := RequestedPublicModelFromContext(ctx); ok && publicModel != "" {
+			claimModel = publicModel
+		}
+		passthroughUnfiltered := account.IsOpenAIPassthroughEnabled() && !account.IsOpenAIPassthroughModelFilterEnabled() && !account.IsOpenAIOAuthLike()
+		if !CompositeAccountMeetsClaimTier(ctx, account, claimModel) && !passthroughUnfiltered {
+			return false
+		}
+	}
+	if claimModel != requestedModel && supportsOpenAIRequestModel(account, claimModel, requireCompact) {
+		return true
+	}
+	return supportsOpenAIRequestModel(account, requestedModel, requireCompact)
 }
 
 // noAvailableOpenAISelectionError builds the standard "no account available" error
@@ -363,71 +546,7 @@ func openAICompactSupportTier(account *Account) int {
 //
 // 注意：对 spark 影子账号，调用方还须额外调用 parentHealthyForShadow(account, lookup)
 // 检查母账号凭据可用性；该检查未内置于本函数，以避免注入 DB 依赖。
-// openAIPlatformConstraint 是 OpenAI 调度链的平台约束：绝大多数路径为单一
-// 平台（NormalizeOpenAICompatiblePlatform 折叠后）；复合分组同族多平台统一
-// 调度为集合（成员均为具体平台 ID——qoder/trae/workbuddy/grok 及国产供应商
-// 经 Normalize 保留原值，折叠只影响单值语义的兜底平台）。零值约束不匹配任何账号。
-type openAIPlatformConstraint struct {
-	platforms []string
-}
-
-// newOpenAIPlatformConstraint 构造平台约束：单值成员按 OpenAI 兼容语义折叠
-//（保持旧行为），集合成员保持具体平台 ID。空入参返回零值约束。
-func newOpenAIPlatformConstraint(platforms ...string) openAIPlatformConstraint {
-	normalized := make([]string, 0, len(platforms))
-	for _, platform := range platforms {
-		platform = strings.TrimSpace(platform)
-		if platform == "" {
-			continue
-		}
-		normalized = append(normalized, NormalizeOpenAICompatiblePlatform(platform))
-	}
-	return openAIPlatformConstraint{platforms: NormalizeCompositePlatformSet(normalized)}
-}
-
-// matches 报告账号平台是否命中约束集合（账号平台是具体 ID，与集合成员
-// 直接比对；单值约束等价于旧的精确匹配）。
-func (c openAIPlatformConstraint) matches(account *Account) bool {
-	if account == nil || len(c.platforms) == 0 {
-		return false
-	}
-	for _, platform := range c.platforms {
-		if account.Platform == platform {
-			return true
-		}
-	}
-	return false
-}
-
-// single 返回唯一成员（单平台约束）；多平台约束返回空串。
-func (c openAIPlatformConstraint) single() string {
-	if len(c.platforms) == 1 {
-		return c.platforms[0]
-	}
-	return ""
-}
-
-// contains 报告约束是否含指定平台成员。
-func (c openAIPlatformConstraint) contains(platform string) bool {
-	for _, candidate := range c.platforms {
-		if candidate == platform {
-			return true
-		}
-	}
-	return false
-}
-
-// includesOpenAI 报告约束是否含 openai 成员（openai 专属调度层的启用条件）。
-func (c openAIPlatformConstraint) includesOpenAI() bool {
-	return c.contains(PlatformOpenAI)
-}
-
-// label 返回日志标签：单平台为平台名，多平台为竖线连接。
-func (c openAIPlatformConstraint) label() string {
-	return schedulingPlatformLabel(c.platforms)
-}
-
-func isOpenAICompatibleAccountEligibleForRequest(ctx context.Context, account *Account, platform openAIPlatformConstraint, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) bool {
+func isOpenAICompatibleAccountEligibleForRequest(ctx context.Context, account *Account, platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) bool {
 	return openAICompatibleAccountEligibilityFailureReason(ctx, account, platform, requestedModel, requireCompact, requiredCapability) == ""
 }
 
@@ -435,7 +554,7 @@ func isOpenAICompatibleAccountEligibleForRequest(ctx context.Context, account *A
 // eligibility check while naming its first veto point. Load-batch selection uses
 // the reason only for server-side no-account diagnostics; the admission behavior
 // remains unchanged.
-func openAICompatibleAccountEligibilityFailureReason(ctx context.Context, account *Account, platform openAIPlatformConstraint, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) string {
+func openAICompatibleAccountEligibilityFailureReason(ctx context.Context, account *Account, platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) string {
 	if reason := openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx, account, platform, requestedModel, requireCompact, requiredCapability); reason != "" {
 		return reason
 	}
@@ -450,25 +569,21 @@ func openAICompatibleAccountEligibilityFailureReason(ctx context.Context, accoun
 // isOpenAICompatibleAccountEligibleForRequestBeforeProfit applies every
 // ordinary scheduling gate. Legacy selection uses it before classifying the
 // profit veto so earlier failures retain their actual reason.
-func isOpenAICompatibleAccountEligibleForRequestBeforeProfit(ctx context.Context, account *Account, platform openAIPlatformConstraint, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) bool {
+func isOpenAICompatibleAccountEligibleForRequestBeforeProfit(ctx context.Context, account *Account, platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) bool {
 	return openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx, account, platform, requestedModel, requireCompact, requiredCapability) == ""
 }
 
-func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Context, account *Account, platform openAIPlatformConstraint, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) string {
+func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Context, account *Account, platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) string {
+	platform = NormalizeOpenAICompatiblePlatform(platform)
 	if account == nil {
 		return "account_nil"
 	}
-	// account_model composite routes publish an alias that only accounts with an
-	// explicit model mapping own. Both scheduler modes (advanced and legacy) must
-	// enforce ownership before any priority/sticky/transport consideration; a
-	// non-owner would forward the raw public alias and get model_not_found or
-	// hit an unrelated same-name upstream model.
 	if source, ok := CompositeRouteSourceFromContext(ctx); ok && source == CompositeRouteSourceAccount {
-		if publicModel, modelOK := RequestedPublicModelFromContext(ctx); modelOK && !explicitModelMappingClaims(*account, publicModel) {
+		if publicModel, modelOK := RequestedPublicModelFromContext(ctx); modelOK && !CompositeAccountMeetsClaimTier(ctx, account, publicModel) {
 			return "account_model_not_owned"
 		}
 	}
-	if !platform.matches(account) || !account.IsOpenAICompatible() {
+	if !account.IsOpenAICompatible() || !openAISchedulingPlatformMatchesAccount(ctx, account, platform) {
 		return "platform_mismatch"
 	}
 	if !account.IsSchedulableForModelWithContext(ctx, requestedModel) {
@@ -507,7 +622,7 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 			return "quota_auto_pause"
 		}
 	}
-	if requestedModel != "" && !supportsOpenAIRequestModel(account, requestedModel, requireCompact) {
+	if requestedModel != "" && !openAISchedulingModelSupported(ctx, account, requestedModel, requireCompact) {
 		return "model_not_supported"
 	}
 	if !account.SupportsOpenAIEndpointCapability(requiredCapability) {
@@ -965,14 +1080,15 @@ func resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel string) strin
 	return strings.TrimSpace(billingModel)
 }
 
-func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.Context, groupID *int64, platform openAIPlatformConstraint, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, error) {
+func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, error) {
 	account, _, err := s.selectAccountForModelWithExclusionsStickyHit(ctx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability, preferLowUpstreamRate)
 	return account, err
 }
 
 // selectAccountForModelWithExclusionsStickyHit 与 selectAccountForModelWithExclusions 相同，
 // 另返回账号是否来自粘性会话命中。
-func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx context.Context, groupID *int64, platform openAIPlatformConstraint, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, bool, error) {
+func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, bool, error) {
+	platform = NormalizeOpenAICompatiblePlatform(platform)
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
 		slog.Warn("channel pricing restriction blocked request",
 			"group_id", derefGroupID(groupID),
@@ -988,7 +1104,7 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx 
 
 	// 2. 获取可调度的 OpenAI 账号
 	// Get schedulable OpenAI accounts
-	accounts, err := s.listSchedulableAccountsForConstraint(ctx, groupID, platform)
+	accounts, err := s.listSchedulableAccounts(ctx, groupID, platform)
 	if err != nil {
 		return nil, false, fmt.Errorf("query accounts failed: %w", err)
 	}
@@ -1021,10 +1137,11 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx 
 //
 // tryStickySessionHit attempts to get account from sticky session.
 // Returns account if hit and usable; clears session and returns nil if account is unavailable.
-func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID *int64, platform openAIPlatformConstraint, sessionHash, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, requiredCapability OpenAIEndpointCapability) *Account {
+func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID *int64, platform string, sessionHash, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, requiredCapability OpenAIEndpointCapability) *Account {
 	if sessionHash == "" {
 		return nil
 	}
+	platform = NormalizeOpenAICompatiblePlatform(platform)
 
 	accountID := stickyAccountID
 	if accountID <= 0 {
@@ -1041,7 +1158,14 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 	ctx = withOpenAIImageSizeStickyAccount(ctx, accountID)
 
 	account, err := s.getSchedulableAccount(ctx, accountID)
-	if err != nil {
+	// (nil, nil) 合法（snapshot miss / 调度阈值暂停 / grok 额度耗尽）：
+	// 跳过 sticky 尝试、保留绑定，回落正常选号。
+	if err != nil || account == nil {
+		return nil
+	}
+	// composite pool denied 平台：sticky 账号只是暂时排除——不 delete（绑定保留），
+	// 不进入下方任何会清绑定的分支，直接回落其它候选。
+	if compositePoolPlatformDenied(ctx, account.Platform) {
 		return nil
 	}
 
@@ -1091,7 +1215,8 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 // (only meaningful when the legacy /responses/compact requireCompact flag is
 // true); the third contains deterministic
 // exclusion diagnostics for the evaluated snapshot.
-func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *int64, platform openAIPlatformConstraint, accounts []Account, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, bool, openAISelectionFilterStats) {
+func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *int64, platform string, accounts []Account, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, bool, openAISelectionFilterStats) {
+	platform = NormalizeOpenAICompatiblePlatform(platform)
 	compactBlocked := false
 	filterStats := openAISelectionFilterStats{pool: len(accounts)}
 	needsUpstreamCheck := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
@@ -1200,10 +1325,11 @@ func (s *OpenAIGatewayService) SelectAccountWithLoadAwareness(ctx context.Contex
 	// 分组利润控制：legacy 公共入口同样装门，保证不经
 	// selectAccountWithScheduler 的调用方也无法绕过利润准入。
 	ctx = s.withOpenAIProfitControlGate(ctx, groupID)
-	return s.selectAccountWithLoadAwareness(ctx, groupID, newOpenAIPlatformConstraint(PlatformOpenAI), sessionHash, requestedModel, excludedIDs, false, "", true)
+	return s.selectAccountWithLoadAwareness(ctx, groupID, PlatformOpenAI, sessionHash, requestedModel, excludedIDs, false, "", true)
 }
 
-func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Context, groupID *int64, platform openAIPlatformConstraint, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, useUpstreamTokenCost bool) (*AccountSelectionResult, error) {
+func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, useUpstreamTokenCost bool) (*AccountSelectionResult, error) {
+	platform = NormalizeOpenAICompatiblePlatform(platform)
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
 		slog.Warn("channel pricing restriction blocked request",
 			"group_id", derefGroupID(groupID),
@@ -1252,7 +1378,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		return markStickySessionHit(selection, stickyHit), selectErr
 	}
 
-	accounts, err := s.listSchedulableAccountsForConstraint(ctx, groupID, platform)
+	accounts, err := s.listSchedulableAccounts(ctx, groupID, platform)
 	if err != nil {
 		return nil, err
 	}
@@ -1278,7 +1404,10 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		accountID := stickyAccountID
 		if accountID > 0 && !isExcluded(accountID) {
 			account, err := s.getSchedulableAccount(ctx, accountID)
-			if err == nil {
+			// 保持旧 nil 降级语义：(nil, nil) 与 sticky miss 等价，直接落 Layer 2。
+			if err == nil && account != nil && !compositePoolPlatformDenied(ctx, account.Platform) {
+				// composite pool denied 平台：sticky 账号暂时排除——不 delete、
+				// 不计 spillover，直接落 Layer 2。
 				clearSticky := shouldClearStickySession(account, requestedModel)
 				if clearSticky {
 					_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
@@ -1352,6 +1481,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		// are not selected again before the bucket is rebuilt.
 		if reason := openAICompatibleAccountEligibilityFailureReason(ctx, acc, platform, requestedModel, false, requiredCapability); reason != "" {
 			filterStats.exclude(reason)
+			if reason == "model_rate_limited" {
+				filterStats.excludeModelRateLimited(ctx, acc, requestedModel)
+			}
 			continue
 		}
 		if !parentHealthyForShadow(acc, parentLookupL2) {
@@ -1565,44 +1697,48 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	return nil, ErrNoAvailableAccounts
 }
 
-// listSchedulableAccountsForConstraints 是 listSchedulableAccounts 的平台约束
-// 版本：单平台约束直接委托旧函数；多平台约束逐平台查询后按账号 ID 合并去重
-//（快照桶/DB 查询/阈值与 grok 免费额度过滤全部复用单平台实现）。
-func (s *OpenAIGatewayService) listSchedulableAccountsForConstraint(ctx context.Context, groupID *int64, platform openAIPlatformConstraint) ([]Account, error) {
-	if len(platform.platforms) <= 1 {
-		single := ""
-		if len(platform.platforms) == 1 {
-			single = platform.platforms[0]
-		}
-		return s.listSchedulableAccounts(ctx, groupID, single)
+func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
+	if openAICompositePoolActive(ctx) {
+		return s.listSchedulableAccountsForCompositePool(ctx, groupID, CompositeCandidatePlatformsFromContext(ctx))
 	}
-	merged := make([]Account, 0)
-	seen := make(map[int64]struct{})
-	var firstErr error
-	for _, member := range platform.platforms {
-		accounts, err := s.listSchedulableAccounts(ctx, groupID, member)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+	return s.listSchedulableAccountsSinglePlatform(ctx, groupID, platform)
+}
+
+// listSchedulableAccountsForCompositePool 逐候选 platform 读取既有单平台桶并把
+// 结果复制进新 slice、按账号 ID 去重。每个桶经独立的 snapshot→DB fallback 链路，
+// 语义与单平台完全等价；池本身 immutable，这里不就地修改任何共享缓存元素，也
+// 不对桶做排序（priority/load/LRU 排序留给下游既有选号算法）。
+// excludedIDs 由调用方按账号 ID 传递，跨平台天然通用；所有候选健康但均不合格时
+// 由下游 filter 产出无容量错误（ErrNoAvailableAccounts），不升级为 UnsupportedModel。
+func (s *OpenAIGatewayService) listSchedulableAccountsForCompositePool(ctx context.Context, groupID *int64, platforms []string) ([]Account, error) {
+	merged := make([]Account, 0, len(platforms)*4)
+	seen := make(map[int64]struct{}, len(platforms)*4)
+	for _, platform := range platforms {
+		// 本次请求被策略 deny 的平台：整平台跳过（候选池本身不变）。
+		if compositePoolPlatformDenied(ctx, platform) {
 			continue
 		}
-		for _, account := range accounts {
-			if _, dup := seen[account.ID]; dup {
+		bucket, err := s.listSchedulableAccountsSinglePlatform(ctx, groupID, platform)
+		if err != nil {
+			return nil, err
+		}
+		for i := range bucket {
+			if _, duplicate := seen[bucket[i].ID]; duplicate {
 				continue
 			}
-			seen[account.ID] = struct{}{}
-			merged = append(merged, account)
+			seen[bucket[i].ID] = struct{}{}
+			merged = append(merged, bucket[i])
 		}
-	}
-	if len(merged) == 0 && firstErr != nil {
-		return nil, firstErr
 	}
 	return merged, nil
 }
 
-func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
+func (s *OpenAIGatewayService) listSchedulableAccountsSinglePlatform(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
 	platform = NormalizeOpenAICompatiblePlatform(platform)
+	// 单平台请求的 attempt ctx 若携带 denied 平台：临时排除，空桶返回。
+	if compositePoolPlatformDenied(ctx, platform) {
+		return nil, nil
+	}
 	if s.schedulerSnapshot != nil {
 		accounts, _, err := s.schedulerSnapshot.ListSchedulableAccounts(ctx, groupID, platform, false)
 		if err != nil {
@@ -1640,7 +1776,7 @@ func (s *OpenAIGatewayService) tryAcquireAccountSlot(ctx context.Context, accoun
 	return s.concurrencyService.AcquireAccountSlot(ctx, accountID, maxConcurrency)
 }
 
-func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccount(ctx context.Context, account *Account, platform openAIPlatformConstraint, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) *Account {
+func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccount(ctx context.Context, account *Account, platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) *Account {
 	fresh := s.resolveFreshSchedulableOpenAIAccountBeforeProfit(ctx, account, platform, requestedModel, requireCompact, requiredCapability)
 	if fresh == nil {
 		return nil
@@ -1651,10 +1787,11 @@ func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccount(ctx context.
 	return fresh
 }
 
-func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccountBeforeProfit(ctx context.Context, account *Account, platform openAIPlatformConstraint, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) *Account {
+func (s *OpenAIGatewayService) resolveFreshSchedulableOpenAIAccountBeforeProfit(ctx context.Context, account *Account, platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) *Account {
 	if account == nil {
 		return nil
 	}
+	platform = NormalizeOpenAICompatiblePlatform(platform)
 
 	fresh := account
 	if s.schedulerSnapshot != nil {
@@ -1697,7 +1834,7 @@ func (s *OpenAIGatewayService) parentAccountLookup(ctx context.Context) func(int
 	}
 }
 
-func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDB(ctx context.Context, account *Account, groupID *int64, platform openAIPlatformConstraint, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) *Account {
+func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDB(ctx context.Context, account *Account, groupID *int64, platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) *Account {
 	latest := s.recheckSelectedOpenAIAccountFromDBBeforeProfit(ctx, account, groupID, platform, requestedModel, requireCompact, requiredCapability)
 	if latest == nil {
 		return nil
@@ -1708,10 +1845,11 @@ func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDB(ctx context.Co
 	return latest
 }
 
-func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBBeforeProfit(ctx context.Context, account *Account, groupID *int64, platform openAIPlatformConstraint, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) *Account {
+func (s *OpenAIGatewayService) recheckSelectedOpenAIAccountFromDBBeforeProfit(ctx context.Context, account *Account, groupID *int64, platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability) *Account {
 	if account == nil {
 		return nil
 	}
+	platform = NormalizeOpenAICompatiblePlatform(platform)
 	if s.schedulerSnapshot == nil || s.accountRepo == nil {
 		if s.openAIGroupRequiresPrivacySet(ctx, groupID) && !account.IsPrivacySet() {
 			return nil

@@ -155,7 +155,7 @@ func TestCompositeRouteResolverUsesAccountModelOwnershipForUnprefixedAlias(t *te
 	resolver.SetModelOwnershipResolver(func(_ context.Context, groupID int64, model string) (CompositeModelOwnership, error) {
 		require.Equal(t, int64(7), groupID)
 		require.Equal(t, "reasoning-alias", model)
-		return CompositeModelOwnership{TargetPlatforms: []string{PlatformDeepseek}, Matched: true}, nil
+		return CompositeModelOwnership{TargetPlatform: PlatformDeepseek, Matched: true}, nil
 	})
 
 	decision, err := resolver.Resolve(context.Background(), 7, "reasoning-alias", CompositeRouteEndpointChatCompletions)
@@ -170,7 +170,7 @@ func TestCompositeRouteResolverUsesAccountModelOwnershipForUnprefixedAlias(t *te
 func TestCompositeRouteResolverAccountOwnershipOverridesBuiltInDetector(t *testing.T) {
 	resolver := NewCompositeRouteResolver(nil)
 	resolver.SetModelOwnershipResolver(func(context.Context, int64, string) (CompositeModelOwnership, error) {
-		return CompositeModelOwnership{TargetPlatforms: []string{PlatformDeepseek}, Matched: true}, nil
+		return CompositeModelOwnership{TargetPlatform: PlatformDeepseek, Matched: true}, nil
 	})
 
 	decision, err := resolver.Resolve(context.Background(), 7, "gpt-5", CompositeRouteEndpointResponses)
@@ -196,7 +196,7 @@ func TestCompositeRouteResolverExplicitRouteBeatsAccountOwnership(t *testing.T) 
 		}},
 	})
 	resolver.SetModelOwnershipResolver(func(context.Context, int64, string) (CompositeModelOwnership, error) {
-		return CompositeModelOwnership{TargetPlatforms: []string{PlatformDeepseek}, Matched: true}, nil
+		return CompositeModelOwnership{TargetPlatform: PlatformDeepseek, Matched: true}, nil
 	})
 
 	decision, err := resolver.Resolve(context.Background(), 7, "reasoning-alias", CompositeRouteEndpointChatCompletions)
@@ -208,36 +208,37 @@ func TestCompositeRouteResolverExplicitRouteBeatsAccountOwnership(t *testing.T) 
 	require.Equal(t, "gpt-5", decision.UpstreamModel)
 }
 
-// Scenario: 同族多平台所有权合并为统一调度集合（TargetPlatform 留空）
-func TestCompositeRouteResolverMergesSameFamilyMultiPlatformOwnership(t *testing.T) {
+// Scenario: 多平台所有权合并为稳定候选池（TargetPlatform 留空、不改写 UpstreamModel）
+func TestCompositeRouteResolverMergesMultiPlatformOwnershipIntoPool(t *testing.T) {
 	resolver := NewCompositeRouteResolver(nil)
 	resolver.SetModelOwnershipResolver(func(context.Context, int64, string) (CompositeModelOwnership, error) {
-		return CompositeModelOwnership{TargetPlatforms: []string{PlatformQoder, PlatformWorkbuddy}, Matched: true}, nil
+		return CompositeModelOwnership{CandidatePlatforms: []string{PlatformQoder, PlatformWorkbuddy}, Matched: true}, nil
 	})
 
 	decision, err := resolver.Resolve(context.Background(), 7, "shared-alias", CompositeRouteEndpointChatCompletions)
 
 	require.NoError(t, err)
 	require.True(t, decision.Matched)
-	require.Equal(t, CompositeRouteSourceAccount, decision.Source)
+	require.Equal(t, CompositeRouteSourceAccountPool, decision.Source)
 	require.Empty(t, decision.TargetPlatform)
-	require.Equal(t, []string{PlatformQoder, PlatformWorkbuddy}, decision.TargetPlatforms)
-	require.Equal(t, "shared-alias", decision.UpstreamModel)
+	require.Equal(t, []string{PlatformQoder, PlatformWorkbuddy}, decision.CandidatePlatforms)
+	require.Empty(t, decision.UpstreamModel, "pool decision must not rewrite the body model")
 }
 
-// Scenario: 跨网关族的多平台别名不被猜测——一条请求只能进一条协议链
-func TestCompositeRouteResolverDoesNotGuessCrossFamilyAccountOwnership(t *testing.T) {
+// Scenario: 跨网关族的多平台别名同样形成候选池（上游池架构允许跨族，handler 按池的族归属分发）
+func TestCompositeRouteResolverAllowsCrossFamilyPoolOwnership(t *testing.T) {
 	resolver := NewCompositeRouteResolver(nil)
 	resolver.SetModelOwnershipResolver(func(context.Context, int64, string) (CompositeModelOwnership, error) {
-		return CompositeModelOwnership{TargetPlatforms: []string{PlatformAnthropic, PlatformQoder}, Matched: true}, nil
+		return CompositeModelOwnership{CandidatePlatforms: []string{PlatformAnthropic, PlatformQoder}, Matched: true}, nil
 	})
 
 	decision, err := resolver.Resolve(context.Background(), 7, "shared-alias", CompositeRouteEndpointChatCompletions)
 
 	require.NoError(t, err)
-	require.False(t, decision.Matched)
+	require.True(t, decision.Matched)
+	require.Equal(t, CompositeRouteSourceAccountPool, decision.Source)
 	require.Empty(t, decision.TargetPlatform)
-	require.Equal(t, "model is exposed by multiple provider platforms", decision.Reason)
+	require.Equal(t, []string{PlatformAnthropic, PlatformQoder}, decision.CandidatePlatforms)
 	require.False(t, decision.OAuthAmbiguous())
 }
 
@@ -264,7 +265,8 @@ func TestCompositeRouteResolverFlagsOAuthAmbiguousOwnership(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, decision.OAuthAmbiguous(), "model=%s", model)
 		require.Equal(t, CompositeRouteReasonAmbiguous, decision.Reason, "model=%s", model)
-	}}
+	}
+}
 
 func TestCompositeRouteResolverOwnershipLookupErrorFallsBackOnlyForDetectableModels(t *testing.T) {
 	lookupErr := errors.New("account catalog unavailable")

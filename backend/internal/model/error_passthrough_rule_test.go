@@ -21,6 +21,7 @@ func TestAllPlatformsIncludesEveryConcretePlatform(t *testing.T) {
 		"typesafe",
 		"command_code",
 		"cline",
+		"ollama_cloud",
 		// 二开源码集成三平台。
 		"workbuddy",
 		"qoder",
