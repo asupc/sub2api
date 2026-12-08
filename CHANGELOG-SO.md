@@ -657,3 +657,54 @@
 - **修复**（根 `Dockerfile`）：将现有构建参数 `NPM_CONFIG_REGISTRY` 同时用于 Corepack 下载 pnpm；未指定时仍用 npm 官方 registry。固定已验证与 lockfile 兼容的 `pnpm@9.15.9`，不再查询 `pnpm@9` 的最新匹配版本。NAS 脚本沿用现有 `NPM_REGISTRY` 入口。
 - **合并影响**：涉及共享根 `Dockerfile`，后续同步保留镜像传递与 pnpm 9 兼容性；不修改 lockfile、`UPSTREAM-BASE` 或 `VERSION`。
 - **验证**：本机通过 `docker build --build-arg NPM_CONFIG_REGISTRY=https://registry.npmmirror.com .` 完整构建并导出镜像，未部署 NAS。
+
+### 同步 v0.2.27 → v0.2.28（2026-12-07）
+
+- **区间与规模**：`6679025 → aa5d53f`（v0.2.27 → v0.2.28，236 提交 / 446 文件，+41868/-2247）。二开侧：约 300 覆盖或三路自动合并、冲突手工裁决 30+ 文件、跳过 13 个已裁剪文件；新增 119 个上游测试/源文件。`UPSTREAM-BASE` 前移至 `aa5d53fe81509314f371d53e3b3aa6495ac88b00`，`backend/cmd/server/VERSION` 为 `0.2.28`（与 tag `v0.2.28`、`resolve-version.sh` 输出一致）。
+- **核心架构变更：composite 账号池（上游 account_pool）**——经用户裁定采用上游池架构作为主线，二开「同族多平台集合」语义改写成池的一种形态：
+  - 决策模型：`CompositeRouteDecision.TargetPlatforms` → `CandidatePlatforms`；新增 `CompositeRouteSourceAccountPool`、`RequiredClaimStrength`、`isCompositePoolDecision`、`WithCompositeCandidatePlatforms`/`CompositeCandidatePlatformsFromContext`、`GenericCompositePoolActive`。
+  - 新增文件：`service/composite_generic_pool.go`、`composite_pool_policy.go`、`composite_account_claims.go`、`composite_pool_attempt_policy.go`、`handler/composite_pool_attempt_policy.go`。
+  - 调度：`openai_gateway_scheduling.go` 采用上游池实现（`openAICompositePoolActive`/`openAICompositePoolAllowsAccount`/`listSchedulableAccountsForCompositePool`/`openAISchedulingPlatformMatchesAccount`）；generic 侧 `listSchedulableAccountsForCompositePool`、`gatewaySchedulingPlatformMatchesAccount`/`gatewaySchedulingModelSupported` 改为池成员 + 认领强度判定。
+  - per-attempt 策略：池请求选号后按实际平台补做 user×platform 配额预检与渠道映射/限制，deny 记入 `poolDenials` 后按 masked 候选池整平台重选；pinned（`previous_response_id` 归属）请求直接回原 policy 错误、不换号。
+- **同步功能（按主题）**：
+  - **Ollama Cloud 平台**：新增平台（domain/constants/platforms、`ollama_cloud_models.go`、`account_ollama_cloud_pricing_gate.go`、前端 `platformCatalog.builtin.json` + `composite_precedence`），OpenAI 兼容族调度、定价预检与 429 探测退避。
+  - **Gemini**：`gemini_responses_compat_service.go` 由 Anthropic 桥改为原生 Responses 实现（`geminiOpenAIProtocol`/`geminiOpenAIForwardOptions`）；Gemini 思考签名硬化（`isPlausibleGeminiThoughtSignature`、`geminiVertexThinkingSignatureMarker`）、grounding（`gemini_grounding.go`）、Responses 状态（`gemini_responses_state.go`）、v1beta 端点。
+  - **OpenAI/Codex**：WS 消息上限（`openai_ws_message_limit.go`）、请求压缩（`openai_codex_request_compression.go`）、gzip 上游请求（`http_upstream_gzip_request.go`）、ETag、连接重置重试、`writeCCPlatformFailure` 协议切换。
+  - **模型与计费**：`model_availability_diagnosis_cache.go`、上游价格系数、Gemini 显式缓存（二开仍裁剪，见跳过项）。
+  - **安全/审计**：`prompt_inline_data.go` 等 prompt 审计路由覆盖调整。
+- **冲突裁决（保留二开语义 + 并入上游行为）**：
+  - `service/composite_platform.go`：采用上游池，重新加入二开 `ContextWithSelectedAccountPlatform`（池内回填实际平台，供 QuotaPlatform/渠道归因）、`NormalizeCompositePlatformSet`、`CompositePlatformsShareGatewayFamily`；`ContextWithSelectedAccountPlatform` 只在候选池成员内回填，不塌缩池。
+  - `service/composite_route_resolver.go`：多平台认领返回池决策（`Source=AccountPool`、`CandidatePlatforms`），移除二开跨族 fail-closed 门（上游池允许跨族，handler 层按族分发）。
+  - `service/gateway_service.go`：`resolveCompositeModelOwnership` 采用上游 claim-strength（strong/wildcard 分层、`RequiredClaimStrength`、`CandidatePlatforms`）。
+  - `service/gateway_scheduling.go`：`resolvePlatform` 回到上游 `(ctx, platform, hasForce, err)` 单值写回；删除二开 `resolveSchedulingPlatforms`/`listSchedulableAccountsForPlatforms`/`isAccountAllowedForPlatforms`/`routingAccountIDsForPlatforms` 等集合版助手。
+  - `service/openai_gateway_scheduling.go`：以上游池实现为主，恢复二开被 `openai_account_scheduler.go` 依赖的 `openAIPlatformConstraint`（`newOpenAIPlatformConstraint`/`matches`/`single`/`contains`/`includesOpenAI`/`label`/`listSchedulableAccountsForConstraint`）与 `SelectAccountForTokenCount(...platformOverride ...string)`。
+  - `service/openai_account_scheduler.go`：采用上游实现，恢复 `OpenAIAccountScheduleRequest.Platforms` 字段与 `platformConstraint()`/`AllowsPlatform()`。
+  - `service/gateway_usage_billing.go`：补回被自动合并静默丢弃的 16 个函数（上游价格系数、成本计算、用量日志等）；移除 Gemini 显式缓存存储计费（二开已裁）。
+  - `service/billing_service.go`：删除引用未定义符号的死代码 `CacheStoragePricePerTokenHour`。
+  - `handler/gateway_handler.go`：保留二开 gemini 分支与上游池委派分支；`handler/gateway_handler_responses.go` 的 gemini 路径使用 attempt ctx。
+  - `handler/openai_gateway_handler.go`：gpt-5.x 映射排除与 AllowMessagesDispatch 豁免改为候选池判定；WS 平台门与 prev-response owner 守卫适配池；**修正二开新增回填的副作用**——移除把选中账号平台写回 `c.Request` ctx 的两处 `ContextWithSelectedAccountPlatform`（该写回会让 per-attempt 策略门与后续重选误判为单目标，导致池策略被整条绕过），平台只存在于 attempt 局部 ctx。
+  - **调度入口平台参数统一为单值**：`openAICompositeSchedulingPlatforms` 仅用于能力判定/日志/WS 族守卫；`SelectAccountWithSchedulerForCapability`/`SelectAccountForTokenCount` 的 `platformOverride` 只取首元素，展开候选集合会让池内第一个平台（如 deepseek）顶掉归一化的 `openai`，使 pinned `previous_response_id` 归属层与 Responses 能力判定失效。所有文本入口改回传 `openAICompatibleRequestPlatform`（composite → openai），池由 ctx 候选驱动。
+  - `service/domain_constants.go`/`domain/constants.go`/`domain/platforms.go`：合并 Ollama Cloud + WorkBuddy/Qoder/Trae 到同一平台注册表。
+  - `repository/scheduler_cache.go`：合并快照投影键（account_mode/api_protocol/api_base_urls + base_url/auth_mode/gemini cache 键）。
+- **跳过项**：
+  - **支付链路**：上游支付相关文件零变更（`git status` 复核无 payment 文件）。
+  - **en 语言包**：零变更。
+  - `service/gemini_models_endpoints.go` 与 `handler/gemini_cached_contents_handler.go`：永久裁剪（`MISSING_IN_SO`），随之上游提交 `08fdfa61d`（/v1beta/models 分页 pageSize/pageToken 透传）不引入，`gemini_mixed_models_test.go` 中对应的 `TestGeminiV1BetaListModels_PaginationQueryForwarding` 一并移除。
+  - Gemini 显式缓存链路（`gemini_cached_content*.go`、`GeminiCachedContentService` 装配）：维持裁剪，wire/handler 不装配。
+  - `deploy/Dockerfile.bundle` 等二开已废弃文件。
+- **测试适配（上游新测试 vs 二开保留语义）**：
+  - `service/composite_platform_test.go`：`TestCompositeGroupSchedulerHasAllCanonicalPlatformBuckets` 期望补入 workbuddy/qoder/trae；新增 `TestContextWithSelectedAccountPlatformBackfillsActualPlatform`。
+  - `service/composite_route_resolver_test.go`、`gateway_multiplatform_test.go`、`openai_account_scheduler_test.go`、`platform_list_test.go`、`server/routes/composite_platform_test.go`：改为池 API（`CandidatePlatforms`/`TargetPlatform` 单值/`Platforms` 字段）。
+  - `gateway_multiplatform_test.go` 的 `TestGatewayService_SelectAccountForModelWithExclusions_CompositeMultiPlatformPool`：typesafe 只经 `/v1/systemone` 服务，不在 generic messages 池的可服务集合内，改用 anthropic + deepseek 验证跨族 failover 与认领门。
+  - `ollama_cloud_scheduling_test.go`：`schedulerCanonicalBucketCount` 期望 30 → 36（17 个具体平台）。
+  - `gemini_messages_history_test.go` / `gemini_messages_vertex_signature_test.go`：上游夹具使用短字符串签名（`SIG_T`/`GEM_T` 等），会被二开生产硬化 `isPlausibleGeminiThoughtSignature` 替换为占位签名。夹具改为真实形状的 base64 签名；AI Studio 路径带标记的非 base64 签名断言为占位签名。
+  - `account_usage_antigravity_auth_test.go`：上游断言 `fetchAvailableModels` 的 `AntigravityQuota`，二开只查 `retrieveUserQuotaSummary`。桩改为返回 quota groups，断言 `AntigravityQuotaGroups`，调用计数 3 → 2。
+  - 删除二开独有 `service/gemini_responses_compat_test.go`（测试已移除的 Anthropic 桥 `claudeToResponsesWriter`）。
+  - `handler/gemini_mixed_models_test.go`：移除分页透传用例与 stub 的 `lastReq` 记录。
+- **依赖/构建链**：`frontend/package.json` 与 `pnpm-workspace.yaml` 双写 dompurify `^3.5.0`/`>=3.5.0` override，`pnpm-lock.yaml` 用 pnpm 9 重生成（dompurify 3.5.1、vue-i18n 11.4.25）；Docker 仍用根 `Dockerfile` + pnpm 9.15.9。
+- **验证**：
+  - 后端：`go build ./...`、`go vet ./...` 通过；`go test -tags=unit ./...` 仅余 CLAUDE.md 记录的存量失败（`TestResolveGeminiThinkingVariant`、`TestConfiguredUpstreamModelsForCapabilitySyncSkipsInjectedAntigravityPassthroughs`、`TestApplyOpenAICompatModelNormalization`、`TestNormalizeAnthropicHistoryToolInputUnwrapsDoubleEncoding`、`TestRealmFallbacks`、`TestRecoverTruncatedEchoSwallowed`、`TestSchedulerMetadataKeepsOpenAICapabilities`、`TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage`）以及已记录的时间敏感用例 `TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort`；composite 池相关新增测试（attempt-policy 12 例、跨族续链、池调度）全部通过。
+  - 前端：`vue-tsc --noEmit` 通过；`vitest run` 304 文件 / 2534 用例全部通过；`vite build` 成功（输出 `backend/internal/web/dist`）。
+  - 版本号一致性：上游 tag `v0.2.28` == `backend/cmd/server/VERSION` `0.2.28` == `resolve-version.sh` `0.2.28`。
+  - 支付与 en 语言包零变更已复核（`git status` 无相关文件）。
+- **合并影响**：composite 架构由「同族多平台集合」切换为上游账号池，后续同步以池语义为基线；`UPSTREAM-BASE` 与 `VERSION` 已同批前移至 v0.2.28。二开新增 `ContextWithSelectedAccountPlatform` 仅作为 attempt 局部回填，不得写回请求 ctx。
