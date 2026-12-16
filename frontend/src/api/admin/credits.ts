@@ -298,6 +298,48 @@ export async function refreshAllBalances(): Promise<WorkbuddyRefreshAllResult> {
   return data
 }
 
+export interface WorkbuddyCatalogModel {
+  id: string
+  display: string
+  efforts?: string[]
+  default_effort?: string
+  can_disable_thinking?: boolean
+  description?: string
+  vendor?: string
+  credits?: string
+  max_input_tokens?: number
+  max_output_tokens?: number
+  supports_vision?: boolean
+  supports_tools?: boolean
+  supports_reasoning?: boolean
+  is_default?: boolean
+}
+
+export interface WorkbuddyModelCatalog {
+  realm: 'cn' | 'global'
+  status: 'live' | 'no_account' | 'unavailable'
+  models: WorkbuddyCatalogModel[]
+}
+
+export interface WorkbuddyThinkingPolicy {
+  mode: 'disabled' | 'client' | 'level' | 'all'
+  model_defaults: Record<string, string>
+}
+
+export async function getModelCatalog(refresh = false): Promise<WorkbuddyModelCatalog[]> {
+  const { data } = await apiClient.get<WorkbuddyModelCatalog[]>('/admin/credits/models', { params: refresh ? { refresh: 1 } : {} })
+  return data
+}
+
+export async function getThinkingPolicy(): Promise<WorkbuddyThinkingPolicy> {
+  const { data } = await apiClient.get<WorkbuddyThinkingPolicy>('/admin/credits/thinking-policy')
+  return data
+}
+
+export async function saveThinkingPolicy(policy: WorkbuddyThinkingPolicy): Promise<void> {
+  await apiClient.put('/admin/credits/thinking-policy', policy)
+}
+
 export const creditsAPI = {
   getOverview,
   getPackages,
@@ -305,6 +347,9 @@ export const creditsAPI = {
   getConsumption,
   getLedger,
   refreshAllBalances,
+  getModelCatalog,
+  getThinkingPolicy,
+  saveThinkingPolicy,
 }
 
 export default creditsAPI

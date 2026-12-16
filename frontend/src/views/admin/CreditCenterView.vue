@@ -1,7 +1,7 @@
 <template>
   <AppLayout>
     <div class="space-y-4">
-      <!-- 顶部导航栏：独立菜单页内 4 Tab + 批量刷新余额 -->
+      <!-- 顶部导航栏：独立菜单页内 Tab + 批量刷新余额 -->
       <div class="card">
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-gray-200 px-3 dark:border-dark-700 sm:px-5">
           <div class="flex flex-wrap items-center gap-1">
@@ -18,7 +18,7 @@
               <span>{{ tab.label }}</span>
             </button>
           </div>
-          <div class="flex items-center gap-2 py-2">
+          <div v-if="activeTab !== 'models'" class="flex items-center gap-2 py-2">
             <button
               type="button"
               class="btn btn-secondary btn-sm"
@@ -35,6 +35,7 @@
       <CreditOverviewTab v-if="activeTab === 'overview'" :reload-key="reloadKey" />
       <CreditTrendsTab v-else-if="activeTab === 'trends'" :reload-key="reloadKey" />
       <CreditConsumptionTab v-else-if="activeTab === 'consumption'" :reload-key="reloadKey" />
+      <CreditModelsTab v-else-if="activeTab === 'models'" />
       <CreditLedgerTab v-else :reload-key="reloadKey" />
     </div>
   </AppLayout>
@@ -50,14 +51,16 @@ import CreditOverviewTab from '@/components/admin/credits/CreditOverviewTab.vue'
 import CreditTrendsTab from '@/components/admin/credits/CreditTrendsTab.vue'
 import CreditConsumptionTab from '@/components/admin/credits/CreditConsumptionTab.vue'
 import CreditLedgerTab from '@/components/admin/credits/CreditLedgerTab.vue'
+import CreditModelsTab from '@/components/admin/credits/CreditModelsTab.vue'
 
-type CreditTabKey = 'overview' | 'trends' | 'consumption' | 'ledger'
+type CreditTabKey = 'overview' | 'trends' | 'consumption' | 'ledger' | 'models'
 
 const tabs: { key: CreditTabKey; label: string }[] = [
   { key: 'overview', label: '概览与构成' },
   { key: 'trends', label: '余额趋势' },
   { key: 'consumption', label: '消耗分析' },
   { key: 'ledger', label: '变动流水' },
+  { key: 'models', label: '模型与档位' },
 ]
 
 const route = useRoute()
@@ -66,7 +69,7 @@ const appStore = useAppStore()
 
 const resolveTab = (raw: unknown): CreditTabKey => {
   const s = String(raw || '').toLowerCase()
-  if (s === 'trends' || s === 'consumption' || s === 'ledger') return s
+  if (s === 'trends' || s === 'consumption' || s === 'ledger' || s === 'models') return s
   return 'overview'
 }
 
