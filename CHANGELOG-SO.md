@@ -8,12 +8,12 @@
 
 | 项 | 状态 |
 |---|---|
-| 上游基准 | `UPSTREAM-BASE`=`aa5d53fe`（v0.2.28）；`backend/cmd/server/VERSION`=0.2.28 |
+| 上游基准 | `UPSTREAM-BASE`=`1579f708`（v0.2.29）；`backend/cmd/server/VERSION`=0.2.29 |
 | 移植源基准 | `PORTER-BASE`：`workbuddy2api-panel` `a19c78fc`（已选择性移植至 `9585d08`，待续大项未结暂不推进）、`qoder2api-hub` `f0b41e46`（已选择性移植至 `f915fc9`，待续大项未结暂不推进）、`trae-workbuddy-switch` `b9e4fbb5`（2026-12-04 推进） |
-| 后端 | 代码 = v0.2.28 + 二开（三平台源码集成、composite 上游账号池 + attempt 局部平台回填、Antigravity 直接模型模式与 `retrieveUserQuotaSummary` 额度组、推理档位全量透传、OpenCode reasoning 回放收口、`models.dev` 后台 12h 异步缓存、账号/计费/网关定制）；模型能力测评已于 10-23 移除 |
-| 前端 | 二开：功能入口裁剪 + UI/UX 体系重构 + 仪表盘/用量统计/账号表格增强；模型能力中心收敛为模型清单单页（无评分）；用量统计含「按 API 统计用量」与模型分布折叠；v0.2.28 同步 Ollama Cloud 目录/图标/配色与渠道监控供应商 |
+| 后端 | 代码 = v0.2.29 + 二开（三平台源码集成、composite 上游账号池 + attempt 局部平台回填、Antigravity 直接模型模式与 `retrieveUserQuotaSummary` 额度组、推理档位全量透传、OpenCode reasoning 回放收口、`models.dev` 后台 12h 异步缓存、账号/计费/网关定制）；模型能力测评已于 10-23 移除；v0.2.29 接入 GPT-6.3 Astra、API Key 忽略 default 档位计费降级、非流式断开续跑计费、按窗口选择自动重置卡；Go 1.27.5 |
+| 前端 | 二开：功能入口裁剪 + UI/UX 体系重构 + 仪表盘/用量统计/账号表格增强；模型能力中心收敛为模型清单单页（无评分）；用量统计含「按 API 统计用量」与模型分布折叠；v0.2.29 同步 GPT-6.3 Astra 模型清单/Key 弹窗与 OpenAI 账号「忽略上游 default 档位降级」「自动重置卡窗口选择」表单 |
 | 数据库 | 官方迁移序列终态（裁剪期 drop 的表由 `deploy/restore-upstream-schema.sql` 恢复，可重放幂等）；二开迁移命名 `NNN_so_*.sql`；上游 v0.2.23 已占用 252（`252_channel_pricing_ultrafast_multiplier.sql`），后续二开迁移从 **253** 起 |
-| 验证基线 | 最近完整验证：2026-12-07（同步 v0.2.28）后端 `go build`/`go vet` 通过，`go test -tags=unit ./...` 仅余 CLAUDE.md 记录的存量失败与时间敏感项 `TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort`；前端 `vue-tsc` + `vitest`（304 文件 / 2534 用例）+ `vite build` 全绿。2026-12-16 `models.dev` 异步化定向单测（`handler/admin`、`service`、`cmd/server`）全绿 |
+| 验证基线 | 2026-12-16（同步 v0.2.29）后端 `go build`/`go vet` 通过，`go test -tags=unit ./...` 仅余 CLAUDE.md 记录的 8 项存量失败与时间敏感项 `TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort`（两项 composite 存量失败本次未复现）；前端 `vue-tsc`/`vue-tsc -b` + `vitest`（305 文件 / 2567 用例）+ `vite build` 全绿（本机无 pnpm，直接调用 `node_modules/.bin`） |
 | 线上实例 | `sub2api:0.2.28-so-20261208`（NAS Compose `/vol2/1000/docker/sub2api/`；旧 tag 均保留作回滚点）；2026-12-16 `models.dev` 异步化尚未构建部署 |
 
 - **功能边界**：支付永久不同步（2026-10-08 用户指示；上游 #7881 EasyPay 回调签名修复未同步，启用支付前需补）；en 语言包永久跳过；Gemini 显式缓存链路（`gemini_cached_content*.go`、`gemini_models_endpoints.go`）维持裁剪；前端已删入口的官方功能视为隐藏（后端接口与表随官方保留）。
@@ -88,6 +88,7 @@
 | v0.2.26 | 11-30 | `0f66714 → f53641e` | 78/201 | Gemini 工具历史补 thought signature、DeepSeek 默认 effort=high、Kimi K3.1 Pro、Antigravity QUOTA_EXHAUSTED 429 立即换号与小数额度、图片 URL 审核、用量表用户名列与上游错误数 |
 | v0.2.27 | 12-03 | `f53641e → 6679025` | 46/197 | 内容审核排除账户与快路径、Codex ETag/首字节前连接重置重试/`Retry-After`、Antigravity 中段 system 保留、Gemini 工具 Schema 收口为 Vertex 白名单、Gemini 4 正式价 |
 | v0.2.28 | 12-07 | `6679025 → aa5d53f` | 236/446 | **composite 切上游账号池架构**、Ollama Cloud 平台、Gemini 原生 Responses 与签名硬化、Codex WS 消息上限/请求压缩/gzip 上游请求、上游价格系数；跳过支付/en/显式缓存 |
+| v0.2.29 | 12-16 | `aa5d53f → 1579f70` | 20/102 | GPT-6.3 Astra、API Key 忽略 default 档位计费降级、非流式断开续跑计费、自动重置卡按窗口选择、标准 Anthropic API Key 探测收窄、转发模型冷却、Go 1.27.5；跳过支付/en/显式缓存 |
 
 ## 平台移植源同步（PORTER-BASE）
 
@@ -158,3 +159,31 @@
     - 新增 `AccountTestService.Start()` / `Stop()` 后台刷新循环（启动异步首刷，此后每 `12h` 刷新一次，单次超时 `2m`，响应体上限 `32 MiB`，不走账号代理/凭据，失败保留旧缓存），并接入 `ProvideAccountTestService` 与 `provideCleanup`。
     - 同步路径改为 `lookupModelsDevMetadata` 纯读内存缓存（无有效 `base_url` 或缓存未就绪直接跳过），彻底消除同步路径对 `models.dev` 的外网阻塞；导出 `RefreshModelsDevRegistry(ctx)` 供后台循环与测试预热。
   - **测试与合并影响**：更新 `upstream_models_test.go`、`openai_codex_context_window_test.go`、`grok_model_catalog_sync_test.go`、`account_handler_available_models_test.go`、`wire_gen_test.go`，新增同步不触网与 12h 异步刷新/失败保留旧缓存单测并全部通过。高冲突面为 `upstream_models.go`、`account_test_service.go`、`cmd/server/wire{,_gen}.go`、`service/wire.go`，后续上游同步需保留「同步零 models.dev 请求 + 12h 后台刷新 + cleanup Stop」语义；无迁移、无前端改动，`UPSTREAM-BASE` 与 `VERSION` 不变。
+- **12-16 上游同步 v0.2.28 → v0.2.29**：见下方「同步 v0.2.29」节；接入 GPT-6.3 Astra 与 GPT-6.3 持久推理档位策略、API Key 忽略 default 档位计费降级开关、自动重置卡按 5h/7d 窗口选择、Anthropic 非流式断开续跑计费（`gateway.non_stream_client_disconnect_timeout` 默认 1800）、标准 Anthropic API Key 探测收窄及 Go 1.27.5；保留二开推理档位全量透传语义。
+
+### 同步 v0.2.29（2026-12-16）
+
+- **区间与规模**：`aa5d53fe → 1579f708`（20 提交 / 102 文件，+6542/-301）。二开侧：34 覆盖、15 上游新增、38 三路自动合并、9 冲突手工裁决、5 跳过、1 上游删除（`assets/partners/logos/cctk.jpg`）。
+- **同步功能**：
+  - **GPT-6.3 Astra**（`41e965a28` 等 8 个提交）：模型常量/清单 `pkg/openai/codex_gpt63_astra.json`、模型元数据与别名映射、定价（沿用 6.2 Astra $8/$40 与 fast 倍率 2.0）、缓存写溢价、长上下文订阅豁免、Responses/WebSocket/Chat 采样清理、日期快照保留、持久推理档位分组策略与 `max` 默认保留。
+  - **API Key 忽略上游 default 档位计费降级**（`afa162bea`、`1d7159208`、`386c4d917`）：账号 extra `openai_ignore_default_service_tier_downgrade`，仅对非 `api.openai.com` 自定义中转地址生效，支持创建/编辑/批量编辑/导入/CRS 同步，地址变更时清理旧选择；前端 `openaiServiceTierBilling.ts` 与表单开关。
+  - **自动重置卡按窗口选择**（`98e6ae4a3`、`150f8af16`）：新增 5h/7d 触发条件开关（`auto_reset_credit_{5,7}d_disabled`）、调度/状态机/校验硬化、调度缓存额外字段白名单；前端编辑表单勾选与校验。
+  - **Anthropic 非流式断开续跑计费**（`770329039`）：新增配置 `gateway.non_stream_client_disconnect_timeout`（默认 1800），`gateway_nonstream_drain.go` 与 `nonstream_client_disconnect.go` 在客户端断开后继续等待上游完成并计费（保持并发槽位），覆盖 Messages/ChatCompletions/Responses 入口。
+  - **Anthropic API Key 标准探测**（`d408be943`、`328009bd1`）：官方 `api.anthropic.com` 的 API Key 使用标准探测载荷/头；OAuth 与第三方中转仍保留 Claude Code 探测。
+  - **转发模型冷却**（`3406fe721`）：`model_rate_limit.go` 在 OpenAI 平台按上游转发模型键检查冷却。
+  - **依赖与工具链**（`a47c0f645`）：Go 1.27.5、`golang.org/x/net v0.64.0`（GO-2026-7052）及 `x/{crypto,mod,sync,term,sys,text,tools}` 同步升级，根/`backend`/`deploy` Dockerfile 镜像 `golang:1.27.5-alpine`。
+  - **赞助商清理**（`fa5fcab5f`、`87d122ded`）：README 三语删除 CCTK/Modelflare 条目与 logo。
+- **冲突裁决**：
+  - `openai_gateway_request_body.go`：保留二开 10-20「推理档位全量透传」语义（`normalizeOpenAIReasoningEffort` 保留 `xhigh`/`max` 原样，`normalizeOpenAIReasoningEffortForModel` 忽略模型不降档），不引入上游 `usesLegacyOpenAIMaxEffort` 旧模型 `max→xhigh` 降档；其余 OpenCode reasoning 剔除、`SanitizeOpenCodeResponsesReasoningReplay` 等本地改动保留。
+  - `openai_compat_model_test.go`、`openai_gpt56_max_test.go`、`openai_reasoning_effort_candidates_test.go`、`openai_ws_v2_passthrough_adapter_effort_test.go`：保留二开「所有模型 `max` 透传」断言，吸收上游新增用例（未登记模型/未知别名/未来模型/旧日期快照等），旧模型与旧日期快照按本地语义断言 `max`；WS 测试保留本地 `NonGPT56PreservesMax` 命名并合并上游 `updateFromResponseCreate` 断言。
+  - `openai_gateway_messages_chat_fallback.go`：保留本地 `openAICompatAnthropicReasoningEffort` 提前计算及 WorkBuddy/Trae 图片丢弃、平台错误分类、think 拆分等二开逻辑，并入上游 GPT-6.3 采样清理条件。
+  - `README.md` / `README_CN.md` / `README_JA.md`：保留本地赞助商链接/条目排版（WandAPI、AIGoCode、BmoPlus 等），采用上游删除 CCTK/Modelflare 的改动。
+- **跳过项**：
+  - `frontend/src/i18n/locales/en/admin/accounts.ts`：en 语言包永久跳过。
+  - `.github/workflows/{backend-ci,release,security-scan}.yml`：二开仓库无此目录（MISSING_IN_SO）。
+  - `assets/partners/logos/modelflare.png`：二开已不存在；`assets/partners/logos/cctk.jpg` 与上游同步删除。
+  - 支付链路、显式缓存链路、已裁剪前端入口零变更（`git status` 复核）。
+- **测试适配**：4 个服务测试文件按本地推理透传语义调整（见冲突裁决）；新增 `openai_gpt63_test.go`、`openai_gpt63_policy_test.go`、`gateway_nonstream_drain*_test.go`、`nonstream_client_disconnect*_test.go`、`account_test_service_anthropic_standard_test.go`、`account/crs_sync_service_tier_billing_test.go` 等上游测试原样通过。
+- **依赖/构建链**：Go 1.27.5；`go mod tidy` 无额外变更；Dockerfile `GOLANG_IMAGE=golang:1.27.5-alpine`；pnpm/前端依赖无变化（无 lock 变更）。
+- **验证**：后端 `go build ./...`、`go vet ./...` 通过；`go test -tags=unit ./...` 仅余 8 项 CLAUDE.md 存量失败（`TestResolveGeminiThinkingVariant`、`TestConfiguredUpstreamModelsForCapabilitySyncSkipsInjectedAntigravityPassthroughs`、`TestApplyOpenAICompatModelNormalization`、`TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage`、`TestNormalizeAnthropicHistoryToolInputUnwrapsDoubleEncoding`、`TestRealmFallbacks`、`TestRecoverTruncatedEchoSwallowed`、`TestSchedulerMetadataKeepsOpenAICapabilities`）与时间敏感项 `TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort`；两条 composite 存量失败本次未复现。前端 `vue-tsc --noEmit`、`vue-tsc -b`、`vitest run`（305 文件 / 2567 用例）、`vite build` 全绿（本机无 pnpm，直接调用 `node_modules/.bin`）。版本一致性：`backend/cmd/server/VERSION`=0.2.29、`resolve-version.sh`=0.2.29、上游 tag `v0.2.29`。
+- **合并影响**：支付链路与 en 语言包零变更；无数据库迁移；高冲突面 `openai_gateway_request_body.go`、`openai_compat_model.go`、`openai_gateway_forward.go`、`openai_gateway_usage.go` 等已按二开语义保留并通过构建/单测。
