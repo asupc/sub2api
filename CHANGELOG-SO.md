@@ -708,3 +708,16 @@
   - 版本号一致性：上游 tag `v0.2.28` == `backend/cmd/server/VERSION` `0.2.28` == `resolve-version.sh` `0.2.28`。
   - 支付与 en 语言包零变更已复核（`git status` 无相关文件）。
 - **合并影响**：composite 架构由「同族多平台集合」切换为上游账号池，后续同步以池语义为基线；`UPSTREAM-BASE` 与 `VERSION` 已同批前移至 v0.2.28。二开新增 `ContextWithSelectedAccountPlatform` 仅作为 attempt 局部回填，不得写回请求 ctx。
+
+### 模型能力同步改为异步 models.dev 缓存（2026-12-16）
+
+- **背景**：`AccountTestService.SyncUpstreamModelCatalog` 在 ID-only 模型清单需要补能力时，会同步向 `https://models.dev/api.json` 发起请求（带账号代理与凭据，8MB 上限，6 小时 TTL）。models.dev 体积增长后，单次账号模型同步被外部下载拖慢，且失败会直接落在同步路径上。
+- **改动**（`service/upstream_models.go`、`service/account_test_service.go`、`service/wire.go`、`cmd/server/wire.go`、`cmd/server/wire_gen.go`）：
+  - 新增 `AccountTestService.Start()`／`Stop()`：启动时异步拉取一次注册表，此后每 `modelsDevRegistryRefreshInterval`（12h）刷新；`modelsDevRegistryFetchTimeout` 2 分钟、响应上限 `modelsDevRegistryBodyLimit` 32MB。刷新走 `httpUpstream.DoWithTLS(req, "", 0, 0, nil)`，不再使用账号代理／凭据（注册表是全局资源）。停止用 `stopCh` + `sync.WaitGroup`，`Start`／`Stop` 各自 `sync.Once` 且停止后不可再启动。
+  - 同步路径改为 `lookupModelsDevMetadata`：只读缓存（`getCachedModelsDevRegistry`），缓存为空或无 provider 匹配时返回 `(nil, nil)` 而非报错；`SyncUpstreamModelCatalog` 因此不再产生任何 models.dev 网络请求，能力缺失按既有 `upstream_model_metadata_incomplete` 告警处理。
+  - 删除 `fetchModelsDevMetadata`／`fetchModelsDevRegistry` 与 `modelsDevRegistryTTL`。
+  - 装配：`ProvideAccountTestService` 末尾调用 `service.Start()`；`provideCleanup` 增加 `AccountTestService` 停止项（`cmd/server/wire.go` 与手工维护的 `wire_gen.go` 同步改动，保留二开手工接线）。
+- **测试**：`upstream_models_test.go` 相关用例改为先显式 `refreshModelsDevRegistry` 再同步，并调整 upstream 响应顺序断言；新增 `TestSyncUpstreamModelCatalogNeverFetchesModelsDevSynchronously`（同步过程只发 1 次请求）与 `TestModelsDevRegistryAsyncRefreshScheduleAndFallback`（12h 间隔、异步首刷、刷新失败保留旧缓存）。`grok_model_catalog_sync_test.go` 改为断言不触发注册表请求，`openai_codex_context_window_test.go` 改为预置缓存。
+- **验证**：`go build ./...`、`gofmt`、`git diff --check` 通过；定向用例（`TestSyncUpstreamModelCatalog*`、`TestModelsDevRegistry*`、`TestFetchModelsDevMetadata*`、`TestGrokCatalogSync*`、`TestCodexContextWindow*`、`TestProvideCleanup*`）全部通过；`go test -tags=unit ./internal/service/` 仅余 HEAD 存量失败（`TestResolveGeminiThinkingVariant`、`TestConfiguredUpstreamModelsForCapabilitySyncSkipsInjectedAntigravityPassthroughs`、`TestApplyOpenAICompatModelNormalization`、时间敏感的 `TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort`）。
+- **合并影响**：`upstream_models.go`、`account_test_service.go`、`cmd/server/wire{,_gen}.go`、`service/wire.go` 均在「高冲突文件」清单内，后续上游同步需保留「同步路径零 models.dev 请求 + 后台定时刷新」语义；`AccountTestService` 生命周期接入 `provideCleanup`，Wire 重新生成后需复核该停止项未被覆盖。无迁移、无前端改动，`UPSTREAM-BASE` 与 `VERSION` 不变。
+- **已知遗留**：`modelMetadataRegistryAt` 现已只写不读，可后续清理。

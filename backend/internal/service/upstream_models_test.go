@@ -52,7 +52,8 @@ func TestFetchModelsDevMetadataAnthropicOAuthAndSetupToken(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader(`{"anthropic":{"models":{"claude-test":{"id":"claude-test","limit":{"context":1000000}}}}}`)),
 			}}}
 			svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
-			metadata, err := svc.fetchModelsDevMetadata(context.Background(), &Account{
+			require.NoError(t, svc.refreshModelsDevRegistry(context.Background()))
+			metadata, err := svc.lookupModelsDevMetadata(&Account{
 				Platform: PlatformAnthropic, Type: accountType,
 			}, []string{"claude-test"})
 			require.NoError(t, err)
@@ -520,14 +521,9 @@ func TestFetchUpstreamSupportedModelsParsesOpenAIResponse(t *testing.T) {
 	require.Equal(t, "Bearer openai-key", upstream.lastReq.Header.Get("Authorization"))
 }
 
-// Scenario: ID-only 模型列表从 Models.dev 补齐能力。
+// Scenario: ID-only 模型列表从已异步缓存的 Models.dev 补齐能力，且同步过程不触发 models.dev 网络请求。
 func TestSyncUpstreamModelCatalogEnrichesOpenCodeIDOnlyListAndPersistsSnapshot(t *testing.T) {
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
-		{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[{"id":"x-preview-f-free","object":"model"}]}`)),
-		},
 		{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -550,6 +546,11 @@ func TestSyncUpstreamModelCatalogEnrichesOpenCodeIDOnlyListAndPersistsSnapshot(t
 				}
 			}`)),
 		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[{"id":"x-preview-f-free","object":"model"}]}`)),
+		},
 	}}
 	repo := &upstreamModelMetadataRepoStub{}
 	svc := &AccountTestService{
@@ -557,6 +558,7 @@ func TestSyncUpstreamModelCatalogEnrichesOpenCodeIDOnlyListAndPersistsSnapshot(t
 		httpUpstream: upstream,
 		cfg:          upstreamModelSyncTestConfig(),
 	}
+	require.NoError(t, svc.refreshModelsDevRegistry(context.Background()))
 	account := &Account{
 		ID:       91,
 		Platform: PlatformOpenAI,
@@ -575,12 +577,12 @@ func TestSyncUpstreamModelCatalogEnrichesOpenCodeIDOnlyListAndPersistsSnapshot(t
 	require.NoError(t, err)
 	require.Equal(t, []string{"x-preview-f-free"}, catalog.Models)
 	require.Len(t, upstream.requests, 2)
-	require.Equal(t, "https://opencode.ai/zen/v1/models", upstream.requests[0].URL.String())
-	require.Equal(t, []string{"account-secret"}, headerValuesEqualFold(upstream.requests[0].Header, "X-Custom-Account-Header"))
-	require.Equal(t, modelsDevRegistryURL, upstream.requests[1].URL.String())
-	require.Empty(t, upstream.requests[1].Header.Get("Authorization"))
-	require.Empty(t, upstream.requests[1].Header.Get("x-api-key"))
-	require.Empty(t, headerValuesEqualFold(upstream.requests[1].Header, "X-Custom-Account-Header"))
+	require.Equal(t, modelsDevRegistryURL, upstream.requests[0].URL.String())
+	require.Empty(t, upstream.requests[0].Header.Get("Authorization"))
+	require.Empty(t, upstream.requests[0].Header.Get("x-api-key"))
+	require.Empty(t, headerValuesEqualFold(upstream.requests[0].Header, "X-Custom-Account-Header"))
+	require.Equal(t, "https://opencode.ai/zen/v1/models", upstream.requests[1].URL.String())
+	require.Equal(t, []string{"account-secret"}, headerValuesEqualFold(upstream.requests[1].Header, "X-Custom-Account-Header"))
 
 	metadata := catalog.Metadata["x-preview-f-free"]
 	require.Equal(t, "Ox Alpha Free (Unlimited)", metadata.DisplayName)
@@ -606,11 +608,6 @@ func TestSyncUpstreamModelCatalogEnrichesOpenCodeIDOnlyListAndPersistsSnapshot(t
 func TestSyncUpstreamModelCatalogUsesConfiguredModelsWhenListEndpointUnsupported(t *testing.T) {
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
 		{
-			StatusCode: http.StatusNotFound,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"error":"not found"}`)),
-		},
-		{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
 			Body: io.NopCloser(strings.NewReader(`{
@@ -631,9 +628,15 @@ func TestSyncUpstreamModelCatalogUsesConfiguredModelsWhenListEndpointUnsupported
 				}
 			}`)),
 		},
+		{
+			StatusCode: http.StatusNotFound,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":"not found"}`)),
+		},
 	}}
 	repo := &upstreamModelMetadataRepoStub{}
 	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	require.NoError(t, svc.refreshModelsDevRegistry(context.Background()))
 	account := &Account{
 		ID: 97, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 		Credentials: map[string]any{
@@ -657,8 +660,8 @@ func TestSyncUpstreamModelCatalogUsesConfiguredModelsWhenListEndpointUnsupported
 	require.Equal(t, []string{"glm-5.3"}, catalog.Models)
 	require.Empty(t, catalog.Warnings)
 	require.Len(t, upstream.requests, 2)
-	require.Equal(t, "https://provider.example/v1/models", upstream.requests[0].URL.String())
-	require.Equal(t, modelsDevRegistryURL, upstream.requests[1].URL.String())
+	require.Equal(t, modelsDevRegistryURL, upstream.requests[0].URL.String())
+	require.Equal(t, "https://provider.example/v1/models", upstream.requests[1].URL.String())
 	metadata := catalog.Metadata["glm-5.3"]
 	require.Equal(t, []string{"low", "medium", "high"}, metadata.SupportedReasoningLevels)
 	require.Equal(t, []string{"text"}, metadata.InputModalities)
@@ -908,14 +911,6 @@ func TestSyncUpstreamModelCatalogIgnoresDedicatedMediaModelsForCompleteness(t *t
 		{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body: io.NopCloser(strings.NewReader(`{"object":"list","data":[
-				{"id":"gpt-6-astra","object":"model"},
-				{"id":"gpt-image-2","object":"model"}
-			]}`)),
-		},
-		{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
 			Body: io.NopCloser(strings.NewReader(`{
 				"openai": {
 					"id": "openai",
@@ -939,9 +934,18 @@ func TestSyncUpstreamModelCatalogIgnoresDedicatedMediaModelsForCompleteness(t *t
 				}
 			}`)),
 		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"object":"list","data":[
+				{"id":"gpt-6-astra","object":"model"},
+				{"id":"gpt-image-2","object":"model"}
+			]}`)),
+		},
 	}}
 	repo := &upstreamModelMetadataRepoStub{}
 	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	require.NoError(t, svc.refreshModelsDevRegistry(context.Background()))
 
 	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), &Account{
 		ID: 113, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
@@ -1082,14 +1086,6 @@ func TestSyncUpstreamModelCatalogEnrichesOfficialOpenAIHostWithoutRegistryAPIFie
 		{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body: io.NopCloser(strings.NewReader(`{"object":"list","data":[
-				{"id":"gpt-6-astra","object":"model"},
-				{"id":"gpt-5.6-sol","object":"model"}
-			]}`)),
-		},
-		{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
 			Body: io.NopCloser(strings.NewReader(`{
 				"openai": {
 					"id": "openai",
@@ -1116,9 +1112,18 @@ func TestSyncUpstreamModelCatalogEnrichesOfficialOpenAIHostWithoutRegistryAPIFie
 				}
 			}`)),
 		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"object":"list","data":[
+				{"id":"gpt-6-astra","object":"model"},
+				{"id":"gpt-5.6-sol","object":"model"}
+			]}`)),
+		},
 	}}
 	repo := &upstreamModelMetadataRepoStub{}
 	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	require.NoError(t, svc.refreshModelsDevRegistry(context.Background()))
 
 	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), &Account{
 		ID: 110, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
@@ -1208,11 +1213,6 @@ func TestSyncUpstreamModelCatalogEnrichesConfiguredMappingModelsMissingFromUpstr
 		{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[{"id":"gpt-5.6-sol","object":"model"}]}`)),
-		},
-		{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
 			Body: io.NopCloser(strings.NewReader(`{
 				"openai": {
 					"id": "openai",
@@ -1237,9 +1237,15 @@ func TestSyncUpstreamModelCatalogEnrichesConfiguredMappingModelsMissingFromUpstr
 				}
 			}`)),
 		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[{"id":"gpt-5.6-sol","object":"model"}]}`)),
+		},
 	}}
 	repo := &upstreamModelMetadataRepoStub{}
 	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	require.NoError(t, svc.refreshModelsDevRegistry(context.Background()))
 
 	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), &Account{
 		ID: 112, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
@@ -1267,18 +1273,19 @@ func TestSyncUpstreamModelCatalogEnrichesConfiguredMappingModelsMissingFromUpstr
 
 func TestSyncUpstreamModelCatalogAstraPartialRefreshPreservesKnownCapabilities(t *testing.T) {
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
-		{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[
-			{"id":"gpt-6-astra","supports_search_tool":false,"apply_patch_tool_type":null},
-			{"id":"still-listed"},{"id":"gpt-image-2"}
-		]}`))},
 		{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"openai":{"id":"openai","models":{
 			"gpt-6-astra":{"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],"modalities":{"input":["text","image"]},"limit":{"context":1050000,"output":128000}},
 			"mapped-only":{"reasoning":false,"modalities":{"input":["text"]},"limit":{"context":64000}},
 			"gpt-image-2":{"reasoning":false,"modalities":{"input":["text","image"]},"limit":{"context":0}}
 		}}}`))},
+		{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[
+			{"id":"gpt-6-astra","supports_search_tool":false,"apply_patch_tool_type":null},
+			{"id":"still-listed"},{"id":"gpt-image-2"}
+		]}`))},
 	}}
 	repo := &upstreamModelMetadataRepoStub{}
 	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	require.NoError(t, svc.refreshModelsDevRegistry(context.Background()))
 	account := &Account{ID: 114, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 		Credentials: map[string]any{"api_key": "test", "base_url": "https://api.openai.com/v1",
 			"model_mapping": map[string]any{"public-model": "mapped-only"}},
@@ -1368,4 +1375,70 @@ func TestFallbackIntegratedPlatformModelIDs(t *testing.T) {
 	require.Contains(t, FallbackIntegratedPlatformModelIDs(PlatformQoder, "bogus"), DefaultQoderTestModel)
 	require.NotEmpty(t, FallbackIntegratedPlatformModelIDs(PlatformTrae, ""))
 	require.Empty(t, FallbackIntegratedPlatformModelIDs(PlatformOpenAI, ""))
+}
+
+func TestSyncUpstreamModelCatalogNeverFetchesModelsDevSynchronously(t *testing.T) {
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[{"id":"gpt-6-astra","object":"model"}]}`)),
+		},
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), &Account{
+		ID: 120, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"gpt-6-astra"}, catalog.Models)
+	require.Len(t, upstream.requests, 1, "SyncUpstreamModelCatalog must not fetch models.dev synchronously")
+	require.Equal(t, "https://api.openai.com/v1/models", upstream.requests[0].URL.String())
+	require.Equal(t, UpstreamModelMetadataIncompleteCode, catalog.Warnings[0].Code)
+}
+
+func TestModelsDevRegistryAsyncRefreshScheduleAndFallback(t *testing.T) {
+	require.Equal(t, 12*time.Hour, modelsDevRegistryRefreshInterval)
+
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{
+				"openai": {
+					"id": "openai",
+					"models": {
+						"gpt-6-astra": {
+							"id": "gpt-6-astra",
+							"name": "GPT-6 Astra",
+							"reasoning": true,
+							"reasoning_options": [{"type":"effort","values":["high"]}],
+							"modalities": {"input":["text"],"output":["text"]},
+							"limit": {"context":1050000,"output":128000}
+						}
+					}
+				}
+			}`)),
+		},
+		{
+			StatusCode: http.StatusBadGateway,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":"bad gateway"}`)),
+		},
+	}}
+	svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+
+	// Start performs an async initial refresh and Stop terminates cleanly.
+	svc.Start()
+	require.Eventually(t, func() bool {
+		return len(svc.getCachedModelsDevRegistry()) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	svc.Stop()
+
+	// Subsequent refresh failure keeps the previously cached registry intact.
+	err := svc.refreshModelsDevRegistry(context.Background())
+	require.Error(t, err)
+	require.Contains(t, svc.getCachedModelsDevRegistry(), "openai")
 }

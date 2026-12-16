@@ -138,22 +138,27 @@ func normalizeGrokAccountTestMode(mode string) string {
 
 // AccountTestService handles account testing operations
 type AccountTestService struct {
-	accountRepo               AccountRepository
-	geminiTokenProvider       *GeminiTokenProvider
-	claudeTokenProvider       *ClaudeTokenProvider
-	grokTokenProvider         *GrokTokenProvider
-	antigravityGatewayService *AntigravityGatewayService
-	httpUpstream              HTTPUpstream
-	cfg                       *config.Config
-	settingService            *SettingService
-	tlsFPProfileService       *TLSFingerprintProfileService
-	modelMetadataRegistryMu   sync.Mutex
-	modelMetadataRegistry     map[string]modelsDevProvider
-	modelMetadataRegistryAt   time.Time
-	pluginManager             *PluginManager
-	openaiGatewayService      *OpenAIGatewayService
-	agentIdentityTaskMu       sync.Mutex
-	agentIdentityWS           agentIdentityWSConnectionInvalidator
+	accountRepo                    AccountRepository
+	geminiTokenProvider            *GeminiTokenProvider
+	claudeTokenProvider            *ClaudeTokenProvider
+	grokTokenProvider              *GrokTokenProvider
+	antigravityGatewayService      *AntigravityGatewayService
+	httpUpstream                   HTTPUpstream
+	cfg                            *config.Config
+	settingService                 *SettingService
+	tlsFPProfileService            *TLSFingerprintProfileService
+	modelMetadataRegistryMu        sync.Mutex
+	modelMetadataRegistry          map[string]modelsDevProvider
+	modelMetadataRegistryAt        time.Time
+	modelMetadataRegistryStopped   bool
+	modelMetadataRegistryStartOnce sync.Once
+	modelMetadataRegistryStopOnce  sync.Once
+	modelMetadataRegistryStopCh    chan struct{}
+	modelMetadataRegistryWG        sync.WaitGroup
+	pluginManager                  *PluginManager
+	openaiGatewayService           *OpenAIGatewayService
+	agentIdentityTaskMu            sync.Mutex
+	agentIdentityWS                agentIdentityWSConnectionInvalidator
 	// grokWSDialer is optional; realtime account tests use the default OpenAI-style
 	// WS dialer when nil (supports proxy + coder/websocket handshake).
 	grokWSDialer openAIWSClientDialer

@@ -124,11 +124,6 @@ func TestCodexContextWindowRegistryEnrichment(t *testing.T) {
 			upstream := &httpUpstreamRecorder{responses: []*http.Response{
 				{
 					StatusCode: http.StatusOK,
-					Body: io.NopCloser(strings.NewReader(fmt.Sprintf(
-						`{"data":[{"id":"gpt-6-astra",%s}]}`, tc.fields))),
-				},
-				{
-					StatusCode: http.StatusOK,
 					Body: io.NopCloser(strings.NewReader(`{"provider":{
 						"id":"provider","api":"https://provider.example/v1","models":{
 							"gpt-6-astra":{"id":"gpt-6-astra","reasoning":true,
@@ -137,10 +132,16 @@ func TestCodexContextWindowRegistryEnrichment(t *testing.T) {
 						}
 					}}`)),
 				},
+				{
+					StatusCode: http.StatusOK,
+					Body: io.NopCloser(strings.NewReader(fmt.Sprintf(
+						`{"data":[{"id":"gpt-6-astra",%s}]}`, tc.fields))),
+				},
 			}}
 			syncer := &AccountTestService{
 				accountRepo: &upstreamModelMetadataRepoStub{}, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig(),
 			}
+			require.NoError(t, syncer.refreshModelsDevRegistry(context.Background()))
 			catalog, err := syncer.SyncUpstreamModelCatalog(context.Background(), &account)
 			require.NoError(t, err)
 			require.Empty(t, catalog.Warnings)

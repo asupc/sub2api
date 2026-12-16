@@ -21,8 +21,10 @@ import (
 
 const (
 	upstreamModelsBodyLimit             int64 = 8 << 20
+	modelsDevRegistryBodyLimit          int64 = 32 << 20
 	modelsDevRegistryURL                      = "https://models.dev/api.json"
-	modelsDevRegistryTTL                      = 6 * time.Hour
+	modelsDevRegistryRefreshInterval          = 12 * time.Hour
+	modelsDevRegistryFetchTimeout             = 2 * time.Minute
 	UpstreamModelMetadataExtraKey             = "upstream_model_metadata"
 	UpstreamModelMetadataIncompleteCode       = "upstream_model_metadata_incomplete"
 	UpstreamModelMetadataPartialCode          = "upstream_model_metadata_partial"
@@ -286,7 +288,7 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 
 	source := "upstream"
 	if upstreamCatalogNeedsRegistry(capabilityIDs, catalog.Metadata) {
-		if registryMetadata, registryErr := s.fetchModelsDevMetadata(ctx, account, enrichIDs); registryErr == nil {
+		if registryMetadata, registryErr := s.lookupModelsDevMetadata(account, enrichIDs); registryErr == nil {
 			for modelID, fallback := range registryMetadata {
 				current := catalog.Metadata[modelID]
 				merged, changed := mergeUpstreamModelMetadata(current, fallback)
@@ -535,21 +537,104 @@ func mergeUpstreamModelMetadata(primary, fallback UpstreamModelMetadata) (Upstre
 	return merged, changed
 }
 
-func (s *AccountTestService) fetchModelsDevMetadata(
-	ctx context.Context,
+// Start launches the background models.dev registry refresh loop.
+// It performs an asynchronous initial fetch on startup and refreshes every 12 hours
+// so SyncUpstreamModelCatalog never blocks on external models.dev downloads.
+func (s *AccountTestService) Start() {
+	if s == nil || s.httpUpstream == nil {
+		return
+	}
+	s.modelMetadataRegistryStartOnce.Do(func() {
+		s.modelMetadataRegistryMu.Lock()
+		if s.modelMetadataRegistryStopped {
+			s.modelMetadataRegistryMu.Unlock()
+			return
+		}
+		if s.modelMetadataRegistryStopCh == nil {
+			s.modelMetadataRegistryStopCh = make(chan struct{})
+		}
+		stopCh := s.modelMetadataRegistryStopCh
+		s.modelMetadataRegistryMu.Unlock()
+
+		s.modelMetadataRegistryWG.Add(1)
+		go func() {
+			defer s.modelMetadataRegistryWG.Done()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				<-stopCh
+				cancel()
+			}()
+
+			s.refreshModelsDevRegistryOnce(ctx)
+
+			ticker := time.NewTicker(modelsDevRegistryRefreshInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					s.refreshModelsDevRegistryOnce(ctx)
+				case <-stopCh:
+					return
+				}
+			}
+		}()
+	})
+}
+
+// Stop stops the background models.dev registry refresh loop and waits for it to exit.
+func (s *AccountTestService) Stop() {
+	if s == nil {
+		return
+	}
+	s.modelMetadataRegistryStopOnce.Do(func() {
+		s.modelMetadataRegistryMu.Lock()
+		s.modelMetadataRegistryStopped = true
+		if s.modelMetadataRegistryStopCh != nil {
+			close(s.modelMetadataRegistryStopCh)
+		}
+		s.modelMetadataRegistryMu.Unlock()
+	})
+	s.modelMetadataRegistryWG.Wait()
+}
+
+func (s *AccountTestService) refreshModelsDevRegistryOnce(ctx context.Context) {
+	if err := s.refreshModelsDevRegistry(ctx); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		slog.Warn("models.dev registry async refresh failed", "error", err)
+	}
+}
+
+func (s *AccountTestService) getCachedModelsDevRegistry() map[string]modelsDevProvider {
+	if s == nil {
+		return nil
+	}
+	s.modelMetadataRegistryMu.Lock()
+	cached := s.modelMetadataRegistry
+	s.modelMetadataRegistryMu.Unlock()
+	return cached
+}
+
+func (s *AccountTestService) lookupModelsDevMetadata(
 	account *Account,
 	modelIDs []string,
 ) (map[string]UpstreamModelMetadata, error) {
-	if s == nil || s.httpUpstream == nil || account == nil {
-		return nil, fmt.Errorf("model metadata registry is not configured")
+	if s == nil || account == nil {
+		return nil, nil
 	}
-	registry, err := s.fetchModelsDevRegistry(ctx, account)
-	if err != nil {
-		return nil, err
+	baseURL := strings.TrimSpace(upstreamModelRegistryBaseURL(account))
+	if baseURL == "" {
+		return nil, nil
 	}
-	provider, ok := matchModelsDevProvider(registry, upstreamModelRegistryBaseURL(account))
+	registry := s.getCachedModelsDevRegistry()
+	if len(registry) == 0 {
+		return nil, nil
+	}
+	provider, ok := matchModelsDevProvider(registry, baseURL)
 	if !ok {
-		return nil, fmt.Errorf("no model metadata provider matches account base URL")
+		return nil, nil
 	}
 
 	metadata := make(map[string]UpstreamModelMetadata)
@@ -576,49 +661,54 @@ func (s *AccountTestService) fetchModelsDevMetadata(
 	return metadata, nil
 }
 
-func (s *AccountTestService) fetchModelsDevRegistry(ctx context.Context, account *Account) (map[string]modelsDevProvider, error) {
-	now := time.Now()
-	s.modelMetadataRegistryMu.Lock()
-	if len(s.modelMetadataRegistry) > 0 && now.Sub(s.modelMetadataRegistryAt) < modelsDevRegistryTTL {
-		cached := s.modelMetadataRegistry
-		s.modelMetadataRegistryMu.Unlock()
-		return cached, nil
-	}
-	s.modelMetadataRegistryMu.Unlock()
+// RefreshModelsDevRegistry fetches and caches the models.dev provider registry.
+// It is intended to be called from the background refresh loop rather than
+// synchronously inside SyncUpstreamModelCatalog.
+func (s *AccountTestService) RefreshModelsDevRegistry(ctx context.Context) error {
+	return s.refreshModelsDevRegistry(ctx)
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsDevRegistryURL, nil)
+func (s *AccountTestService) refreshModelsDevRegistry(ctx context.Context) error {
+	if s == nil || s.httpUpstream == nil {
+		return fmt.Errorf("model metadata registry is not configured")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, modelsDevRegistryFetchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, modelsDevRegistryURL, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
+	resp, err := s.httpUpstream.DoWithTLS(req, "", 0, 0, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("model metadata registry returned HTTP %d", resp.StatusCode)
+		return fmt.Errorf("model metadata registry returned HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, upstreamModelsBodyLimit+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, modelsDevRegistryBodyLimit+1))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if int64(len(body)) > upstreamModelsBodyLimit {
-		return nil, fmt.Errorf("model metadata registry response exceeds %d bytes", upstreamModelsBodyLimit)
+	if int64(len(body)) > modelsDevRegistryBodyLimit {
+		return fmt.Errorf("model metadata registry response exceeds %d bytes", modelsDevRegistryBodyLimit)
 	}
 	var registry map[string]modelsDevProvider
 	if err := json.Unmarshal(body, &registry); err != nil {
-		return nil, fmt.Errorf("parse model metadata registry: %w", err)
+		return fmt.Errorf("parse model metadata registry: %w", err)
 	}
 	if len(registry) == 0 {
-		return nil, fmt.Errorf("model metadata registry is empty")
+		return fmt.Errorf("model metadata registry is empty")
 	}
 
 	s.modelMetadataRegistryMu.Lock()
 	s.modelMetadataRegistry = registry
-	s.modelMetadataRegistryAt = now
+	s.modelMetadataRegistryAt = time.Now()
 	s.modelMetadataRegistryMu.Unlock()
-	return registry, nil
+	slog.Info("models.dev registry refreshed", "provider_count", len(registry))
+	return nil
 }
 
 func upstreamMetadataFromModelsDevModel(modelID string, model modelsDevModel) UpstreamModelMetadata {
