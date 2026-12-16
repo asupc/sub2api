@@ -1866,8 +1866,19 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 	return replaceOpenAIRawInput(normalized, input, items), true, nil
 }
 
+func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
+	if openai.GPT63ModelID(model) == "" {
+		return body, nil
+	}
+	if err := validateGPT61RawEffort(body, model); err != nil {
+		return body, err
+	}
+	normalized, _, err := normalizeGPT6ResponsesSampling(body, model)
+	return normalized, err
+}
+
 func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, error) {
-	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
+	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
 		return body, false, nil
 	}
 	out := body
@@ -2827,6 +2838,32 @@ func writeOpenAIFastPolicyBlockedResponse(c *gin.Context, err *OpenAIFastBlocked
 	})
 }
 
+// writeOpenAIReasoningEffortPolicyDeniedResponse writes a 403 JSON response
+// (or a Responses SSE failure event when compact/slot-wait keepalive already
+// committed HTTP 200 text/event-stream headers) for a request denied by the
+// group reasoning effort policy.
+func writeOpenAIReasoningEffortPolicyDeniedResponse(c *gin.Context, err error) {
+	if c == nil || err == nil {
+		return
+	}
+	MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+	MarkResponseCommitted(c)
+	if StopOpenAICompactSSEKeepaliveCommitted(c) ||
+		(c.Writer != nil && c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+		writeOpenAICompactSSEFailureMessage(c, http.StatusForbidden, "permission_error", err.Error())
+		return
+	}
+	if c.Writer == nil {
+		return
+	}
+	c.JSON(http.StatusForbidden, gin.H{
+		"error": gin.H{
+			"type":    "permission_error",
+			"message": err.Error(),
+		},
+	})
+}
+
 // applyOpenAIFastPolicyToWSResponseCreate evaluates the OpenAI fast policy
 // against a single client→upstream WebSocket frame whose top-level
 // "type"=="response.create". It mirrors the HTTP-side
@@ -3407,7 +3444,7 @@ func validateGPT61CompatRequest(body []byte, model string) error {
 }
 
 func validateGPT61RawEffort(body []byte, model string) error {
-	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" {
+	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "" {
 		return nil
 	}
 	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {

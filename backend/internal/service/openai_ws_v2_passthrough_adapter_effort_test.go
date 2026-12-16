@@ -32,6 +32,9 @@ func TestWSPassthroughUsageMeta_InitFromFirstFrame_NonGPT56PreservesMax(t *testi
 	requested := meta.requestedReasoningEffort.Load()
 	require.NotNil(t, requested)
 	require.Equal(t, "max", *requested)
+
+	meta.updateFromResponseCreate(body, "future-model", "gpt-5.4")
+	require.Equal(t, "max", *meta.reasoningEffort.Load())
 }
 
 func TestWSPassthroughUsageMeta_UpdateFromResponseCreate_MappedModelCandidate(t *testing.T) {
