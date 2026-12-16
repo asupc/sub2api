@@ -61,6 +61,11 @@ func (u *syncUpstreamHTTPUpstream) DoWithTLS(req *http.Request, proxyURL string,
 }
 
 func setupSyncUpstreamModelsRouter(adminSvc service.AdminService, upstream service.HTTPUpstream) *gin.Engine {
+	router, _ := setupSyncUpstreamModelsRouterWithService(adminSvc, upstream)
+	return router
+}
+
+func setupSyncUpstreamModelsRouterWithService(adminSvc service.AdminService, upstream service.HTTPUpstream) (*gin.Engine, *service.AccountTestService) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	accountTestSvc := service.NewAccountTestService(
@@ -76,7 +81,7 @@ func setupSyncUpstreamModelsRouter(adminSvc service.AdminService, upstream servi
 	handler := NewAccountHandler(adminSvc, nil, nil, nil, nil, nil, nil, nil, accountTestSvc, nil, nil, nil, nil, nil)
 	router.POST("/api/v1/admin/accounts/:id/models/sync-upstream", handler.SyncUpstreamModels)
 	router.POST("/api/v1/admin/accounts/models/sync-upstream-preview", handler.SyncUpstreamModelsPreview)
-	return router
+	return router, accountTestSvc
 }
 
 func TestAccountHandlerGetAvailableModels_SourceIntegratedPlatformsUseOwnCatalog(t *testing.T) {
@@ -742,11 +747,6 @@ func TestAccountHandlerSyncUpstreamModelsReturnsCapabilityMetadata(t *testing.T)
 func TestAccountHandlerSyncUpstreamModelsPreviewUsesProvidedModelMapping(t *testing.T) {
 	upstream := &syncUpstreamHTTPUpstream{responses: []*http.Response{
 		{
-			StatusCode: http.StatusNotFound,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"error":"not found"}`)),
-		},
-		{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
 			Body: io.NopCloser(strings.NewReader(`{
@@ -764,8 +764,14 @@ func TestAccountHandlerSyncUpstreamModelsPreviewUsesProvidedModelMapping(t *test
 				}
 			}`)),
 		},
+		{
+			StatusCode: http.StatusNotFound,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":"not found"}`)),
+		},
 	}}
-	router := setupSyncUpstreamModelsRouter(newStubAdminService(), upstream)
+	router, accountTestSvc := setupSyncUpstreamModelsRouterWithService(newStubAdminService(), upstream)
+	require.NoError(t, accountTestSvc.RefreshModelsDevRegistry(context.Background()))
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(
