@@ -47,6 +47,7 @@ type AdminHandlers struct {
 	PlatformOps            *admin.PlatformOpsHandler
 	TraeOAuth              *admin.TraeOAuthHandler
 	WorkbuddyOAuth         *admin.WorkbuddyOAuthHandler
+	WorkbuddyCredit        *admin.WorkbuddyCreditHandler
 	QoderOAuth             *admin.QoderOAuthHandler
 }
 

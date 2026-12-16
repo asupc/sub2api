@@ -485,6 +485,8 @@ type OpenAIGatewayService struct {
 	// accountDailyCreditRepo 二开：qoder/workbuddy 每日积分消耗累计（setter 注入，
 	// 见 SetAccountDailyCreditRepository；nil = 未装配，统计静默跳过）。
 	accountDailyCreditRepo AccountDailyCreditRepository
+	// workbuddyCreditAnalytics 二开：WorkBuddy 积分中心观测服务（小时级聚合与单请求积分映射）。
+	workbuddyCreditAnalytics *WorkbuddyCreditAnalyticsService
 
 	liveAttestation       liveattestation.Provider
 	liveAttestationCipher SecretEncryptor

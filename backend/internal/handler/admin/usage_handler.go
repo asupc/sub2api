@@ -21,10 +21,18 @@ import (
 
 // UsageHandler handles admin usage-related requests
 type UsageHandler struct {
-	usageService   *service.UsageService
-	apiKeyService  *service.APIKeyService
-	adminService   service.AdminService
-	cleanupService *service.UsageCleanupService
+	usageService             *service.UsageService
+	apiKeyService            *service.APIKeyService
+	adminService             service.AdminService
+	cleanupService           *service.UsageCleanupService
+	workbuddyCreditAnalytics *service.WorkbuddyCreditAnalyticsService
+}
+
+// SetWorkbuddyCreditAnalytics 注入 WorkBuddy 积分观测服务，用于在列表返回中补充单次请求消耗积分。
+func (h *UsageHandler) SetWorkbuddyCreditAnalytics(svc *service.WorkbuddyCreditAnalyticsService) {
+	if h != nil {
+		h.workbuddyCreditAnalytics = svc
+	}
 }
 
 // NewUsageHandler creates a new admin usage handler
@@ -213,7 +221,36 @@ func (h *UsageHandler) List(c *gin.Context) {
 		return
 	}
 
-	response.Paginated(c, adminUsageLogResponses(c, records), result.Total, page, pageSize)
+	respItems := adminUsageLogResponses(c, records)
+	if h.workbuddyCreditAnalytics != nil && len(records) > 0 {
+		reqIDs := make([]string, 0, len(records))
+		for i := range records {
+			if records[i].RequestID != "" {
+				reqIDs = append(reqIDs, records[i].RequestID)
+			}
+		}
+		if creditMap := h.workbuddyCreditAnalytics.GetRequestCreditsMap(c.Request.Context(), reqIDs); len(creditMap) > 0 {
+			switch items := respItems.(type) {
+			case []dto.AdminUsageLog:
+				for i := range items {
+					if v, ok := creditMap[items[i].RequestID]; ok && v > 0 {
+						val := v
+						items[i].UpstreamCredits = &val
+					}
+				}
+			case []gin.H:
+				for i := range items {
+					if reqID, _ := items[i]["request_id"].(string); reqID != "" {
+						if v, ok := creditMap[reqID]; ok && v > 0 {
+							items[i]["upstream_credits"] = v
+						}
+					}
+				}
+			}
+		}
+	}
+
+	response.Paginated(c, respItems, result.Total, page, pageSize)
 }
 
 // Stats handles getting usage statistics with filters

@@ -37,7 +37,7 @@ func TestWorkbuddyOpsService_TaskRegistryMatchesSpec(t *testing.T) {
 	require.Equal(t, 4*time.Hour, byID["growth_sweep"].Interval, "补领清扫周期幂等（162762f）")
 	require.Equal(t, 6*time.Hour, byID["compensation"].Interval, "补偿先查后领（d48b715）")
 	require.True(t, byID["compensation"].IncludeDisabled, "补偿是积分恢复入口，error 账号也要领")
-	require.Equal(t, 6*time.Hour, byID["balance"].Interval)
+	require.Equal(t, 30*time.Minute, byID["balance"].Interval)
 	require.True(t, byID["balance"].IncludeDisabled)
 
 	// 注册表模式：构造即注册，通用端点可按平台查到。
@@ -105,14 +105,14 @@ func TestWorkbuddyOpsService_TaskDueIntervalSemantics(t *testing.T) {
 	account := wbWorkbuddyAccount()
 	// LastRun 零值 → 首跑到期。
 	require.True(t, svc.taskDue(account, balance, now))
-	// 3h 前：6h 间隔未到。
+	// 10min 前：30m 间隔未到。
 	account.Extra = map[string]any{opsStateKey: map[string]any{"balance": map[string]any{
-		"last_run": now.Add(-3 * time.Hour).Format(time.RFC3339),
+		"last_run": now.Add(-10 * time.Minute).Format(time.RFC3339),
 	}}}
 	require.False(t, svc.taskDue(account, balance, now))
-	// 7h 前：到期。
+	// 40min 前：到期。
 	account.Extra = map[string]any{opsStateKey: map[string]any{"balance": map[string]any{
-		"last_run": now.Add(-7 * time.Hour).Format(time.RFC3339),
+		"last_run": now.Add(-40 * time.Minute).Format(time.RFC3339),
 	}}}
 	require.True(t, svc.taskDue(account, balance, now))
 }

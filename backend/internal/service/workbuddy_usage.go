@@ -46,6 +46,11 @@ const workbuddyExpiringSoon = 48 * time.Hour
 // QueryWorkbuddyQuota 查询单账号积分余额：落 extra["wb_quota"] 快照并做
 // wb_no_credit 恢复判定（余额恢复且账号是本逻辑罚停的 → 清错误并恢复调度）。
 func (s *WorkbuddyOAuthService) QueryWorkbuddyQuota(ctx context.Context, accountID int64) (*WorkbuddyQuotaSnapshot, error) {
+	return s.QueryWorkbuddyQuotaWithSource(ctx, accountID, "manual_query", "")
+}
+
+// QueryWorkbuddyQuotaWithSource 带来源标签查询单账号积分余额，并通知积分观测服务记录水位与变动流水。
+func (s *WorkbuddyOAuthService) QueryWorkbuddyQuotaWithSource(ctx context.Context, accountID int64, source, note string) (*WorkbuddyQuotaSnapshot, error) {
 	if s == nil || s.accountRepo == nil {
 		return nil, infraerrors.New(http.StatusInternalServerError, "WORKBUDDY_QUOTA_REPO_NOT_CONFIGURED", "account repository is not configured")
 	}
@@ -63,7 +68,32 @@ func (s *WorkbuddyOAuthService) QueryWorkbuddyQuota(ctx context.Context, account
 	if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{workbuddyQuotaExtraKey: snapshot}); err != nil {
 		slog.Warn("workbuddy quota snapshot persist failed", "account_id", account.ID, "error", err)
 	}
+	recordWorkbuddySchedulingQuotaSnapshot(account.ID, snapshot, workbuddySchedulingNow())
 	s.recoverWorkbuddyNoCredit(ctx, account, snapshot)
+	if s.creditAnalytics != nil {
+		s.creditAnalytics.RecordBalanceObservation(ctx, account, snapshot, source, note)
+	}
+	return snapshot, nil
+}
+
+// QueryWorkbuddyQuotaForAccount 供调度前按已加载账号直接查询积分过期情况（省去重复 GetByID），
+// 成功后更新调度缓存并回写 extra["wb_quota"] 快照。
+func (s *WorkbuddyOAuthService) QueryWorkbuddyQuotaForAccount(ctx context.Context, account *Account) (*WorkbuddyQuotaSnapshot, error) {
+	if s == nil || account == nil || account.Platform != PlatformWorkbuddy {
+		return nil, nil
+	}
+	snapshot, err := s.probeWorkbuddyQuota(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	recordWorkbuddySchedulingQuotaSnapshot(account.ID, snapshot, workbuddySchedulingNow())
+	if s.accountRepo != nil {
+		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if err := s.accountRepo.UpdateExtra(persistCtx, account.ID, map[string]any{workbuddyQuotaExtraKey: snapshot}); err != nil {
+			slog.Warn("workbuddy pre-schedule quota snapshot persist failed", "account_id", account.ID, "error", err)
+		}
+	}
 	return snapshot, nil
 }
 
@@ -130,10 +160,11 @@ func (s *WorkbuddyOAuthService) recoverWorkbuddyNoCredit(ctx context.Context, ac
 
 // ZeroWorkbuddyQuotaExtra 积分耗尽时把快照清零（402 路径调用，配合罚号）。
 func ZeroWorkbuddyQuotaExtra(ctx context.Context, repo AccountRepository, accountID int64) {
+	snapshot := WorkbuddyQuotaSnapshot{Remain: 0, Total: 0, UpdatedAt: time.Now().Format(time.RFC3339)}
+	recordWorkbuddySchedulingQuotaSnapshot(accountID, &snapshot, workbuddySchedulingNow())
 	if repo == nil {
 		return
 	}
-	snapshot := WorkbuddyQuotaSnapshot{Remain: 0, Total: 0, UpdatedAt: time.Now().Format(time.RFC3339)}
 	if err := repo.UpdateExtra(ctx, accountID, map[string]any{workbuddyQuotaExtraKey: snapshot}); err != nil {
 		slog.Warn("workbuddy quota zero-out failed", "account_id", accountID, "error", err)
 	}

@@ -78,6 +78,9 @@ func (c *Client) UserResourceDetailedWithExpiry(ctx context.Context, cred Creden
 			Data struct {
 				Accounts []struct {
 					PackageName         string `json:"PackageName"`
+					DeductionEndTime    int64  `json:"DeductionEndTime"`
+					ExpiredTime         string `json:"ExpiredTime"`
+					PackageEndTime      string `json:"PackageEndTime"`
 					CycleEndTime        string `json:"CycleEndTime"` // "2006-01-02 15:04:05"，缺省/空 = 无到期
 					CapacitySize        int64  `json:"CapacitySize"`
 					CapacityRemain      int64  `json:"CapacityRemain"`
@@ -117,7 +120,7 @@ func (c *Client) UserResourceDetailedWithExpiry(ctx context.Context, cred Creden
 		if r <= 0 {
 			continue
 		}
-		end, ok := parsePackageEndTime(acct.CycleEndTime)
+		end, ok := resolvePackageExpiryTime(acct.DeductionEndTime, acct.ExpiredTime, acct.PackageEndTime, acct.CycleEndTime)
 		if !ok || !end.After(now) {
 			continue
 		}
@@ -279,17 +282,34 @@ func packageRemainUsed(a respAccount) (remain, used, size int64) {
 	return remain, used, size
 }
 
+// resolvePackageExpiryTime 解析单个套餐的到期时刻：优先 DeductionEndTime（可抵扣
+// 窗口结束，真失效时刻），缺失依次回落 ExpiredTime / PackageEndTime / CycleEndTime。
+func resolvePackageExpiryTime(deductionEndTime int64, expiredTime, packageEndTime, cycleEndTime string) (time.Time, bool) {
+	if deductionEndTime > 0 {
+		return time.UnixMilli(deductionEndTime).In(softRateResetLoc), true
+	}
+	for _, raw := range []string{expiredTime, packageEndTime, cycleEndTime} {
+		if t, ok := parsePackageEndTime(raw); ok {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 // parsePackageEndTime 统一解析上游套餐到期时间。空值、格式异常返回 false，
 // 调用方据此保守地不把该包计入最早到期路由。
 func parsePackageEndTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return time.Time{}, false
 	}
-	t, err := time.ParseInLocation(packageEndLayout, raw, softRateResetLoc)
-	if err != nil {
-		return time.Time{}, false
+	if t, err := time.ParseInLocation(packageEndLayout, raw, softRateResetLoc); err == nil {
+		return t, true
 	}
-	return t, true
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.In(softRateResetLoc), true
+	}
+	return time.Time{}, false
 }
 
 // CreditPackage 单个积分包的构成明细（面板「积分构成」用）。

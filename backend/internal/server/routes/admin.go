@@ -75,6 +75,9 @@ func RegisterAdminRoutes(
 		// WorkBuddy OAuth（设备授权流与账号积分查询）
 		registerWorkbuddyOAuthRoutes(admin, h)
 
+		// WorkBuddy 积分中心（概览/逐包构成/余额趋势/消耗分析/变动流水）
+		registerWorkbuddyCreditRoutes(admin, h)
+
 		// Qoder OAuth（设备授权流、PAT 导入与账号积分查询）
 		registerQoderOAuthRoutes(admin, h)
 
@@ -569,6 +572,22 @@ func registerWorkbuddyOAuthRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		workbuddy.POST("/oauth/create-from-oauth", h.Admin.WorkbuddyOAuth.CreateAccountFromOAuth)
 		workbuddy.POST("/accounts/:id/refresh", h.Admin.WorkbuddyOAuth.RefreshAccountToken)
 		workbuddy.GET("/accounts/:id/quota", h.Admin.WorkbuddyOAuth.QueryQuota)
+	}
+}
+
+// registerWorkbuddyCreditRoutes 注册 WorkBuddy 积分中心观测端点。
+func registerWorkbuddyCreditRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	if h.Admin.WorkbuddyCredit == nil {
+		return
+	}
+	credits := admin.Group("/credits")
+	{
+		credits.GET("/overview", h.Admin.WorkbuddyCredit.Overview)
+		credits.GET("/packages", h.Admin.WorkbuddyCredit.Packages)
+		credits.GET("/balance-history", h.Admin.WorkbuddyCredit.BalanceHistory)
+		credits.GET("/consumption", h.Admin.WorkbuddyCredit.Consumption)
+		credits.GET("/ledger", h.Admin.WorkbuddyCredit.Ledger)
+		credits.POST("/refresh-all", h.Admin.WorkbuddyCredit.RefreshAllBalances)
 	}
 }
 

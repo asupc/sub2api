@@ -616,6 +616,10 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// 放在这里是与 usage_logs 落库语义对齐：同一请求的 usage 只记录一次，
 	// 积分累加自然只发生一次；simple mode / 计费失败分支同样记录。
 	s.RecordAccountDailyCredits(ctx, account, result.Usage.Credits)
+	// 二开：WorkBuddy 积分中心小时级聚合与单请求积分映射（best-effort）。
+	if s.workbuddyCreditAnalytics != nil && account != nil && account.Platform == PlatformWorkbuddy {
+		s.workbuddyCreditAnalytics.RecordRequestUsage(ctx, account, usageLog.RequestID, usageLog.Model, result.Usage)
+	}
 
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {

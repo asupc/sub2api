@@ -173,6 +173,7 @@ type openAIAccountLoadPlan struct {
 	topK                      int
 	loadSkew                  float64
 	includeOverflowFallback   bool
+	workbuddyExpiryOrder      workbuddyCreditExpiryOrder
 }
 
 type openAIAccountLoadSelectionAttempt struct {
@@ -1082,6 +1083,7 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 		plan.topK = 1
 	}
 
+	plan.workbuddyExpiryOrder = prepareWorkbuddyCreditExpiryOrder(ctx, filtered)
 	plan.selectionOrder = s.buildOpenAISelectionOrder(req, plan)
 	return plan
 }
@@ -1090,7 +1092,7 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAISelectionOrder(
 	req OpenAIAccountScheduleRequest,
 	plan openAIAccountLoadPlan,
 ) []openAIAccountCandidateScore {
-	buildSelectionOrder := func(pool []openAIAccountCandidateScore) []openAIAccountCandidateScore {
+	buildSinglePoolOrder := func(pool []openAIAccountCandidateScore) []openAIAccountCandidateScore {
 		if len(pool) == 0 || plan.topK <= 0 {
 			return nil
 		}
@@ -1138,6 +1140,23 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAISelectionOrder(
 			return isOpenAIAccountCandidateBetter(overflow[i], overflow[j])
 		})
 		return append(primary, overflow...)
+	}
+
+	buildSelectionOrder := func(pool []openAIAccountCandidateScore) []openAIAccountCandidateScore {
+		if !plan.workbuddyExpiryOrder.enabled || len(pool) == 0 {
+			return buildSinglePoolOrder(pool)
+		}
+		if allWorkbuddyCandidates(pool) {
+			buckets := plan.workbuddyExpiryOrder.groupCandidatesByExpiryRank(pool)
+			out := make([]openAIAccountCandidateScore, 0, len(pool))
+			for _, bucket := range buckets {
+				out = append(out, buildSinglePoolOrder(bucket)...)
+			}
+			return out
+		}
+		out := buildSinglePoolOrder(pool)
+		plan.workbuddyExpiryOrder.sortCandidateScores(out)
+		return out
 	}
 
 	if req.RequireCompact {

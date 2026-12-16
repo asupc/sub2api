@@ -56,6 +56,19 @@ func ProvideWorkbuddyOpsService(accountRepo AccountRepository, workbuddyOAuthSer
 	return svc
 }
 
+// ProvideWorkbuddyCreditAnalyticsService 构造 WorkBuddy 积分中心观测服务，并挂接到 OAuth 与网关记录路径。
+func ProvideWorkbuddyCreditAnalyticsService(
+	repo WorkbuddyCreditRepository,
+	accountRepo AccountRepository,
+	workbuddyOAuthService *WorkbuddyOAuthService,
+	openAIGatewayService *OpenAIGatewayService,
+) *WorkbuddyCreditAnalyticsService {
+	svc := NewWorkbuddyCreditAnalyticsService(repo, accountRepo, workbuddyOAuthService)
+	workbuddyOAuthService.SetCreditAnalyticsService(svc)
+	openAIGatewayService.SetWorkbuddyCreditAnalyticsService(svc)
+	return svc
+}
+
 // ProvideQoderOAuthService 构造 qoder OAuth 会话、PAT 导入与刷新服务（登录
 // 会话在进程内，刷新按账号独立调用，无后台任务）。
 func ProvideQoderOAuthService(accountRepo AccountRepository, proxyRepo ProxyRepository) *QoderOAuthService {
@@ -947,6 +960,7 @@ var ProviderSet = wire.NewSet(
 	ProvideTraeOAuthService,
 	ProvideTraeOpsService,
 	ProvideWorkbuddyOAuthService,
+	ProvideWorkbuddyCreditAnalyticsService,
 	ProvideQoderOAuthService,
 	ProvideQoderOpsService,
 	NewGeminiOAuthService,

@@ -51,16 +51,19 @@ func ProvideAdminHandlers(
 	platformOpsHandler *admin.PlatformOpsHandler,
 	traeOAuthHandler *admin.TraeOAuthHandler,
 	workbuddyOAuthHandler *admin.WorkbuddyOAuthHandler,
+	workbuddyCreditHandler *admin.WorkbuddyCreditHandler,
 	qoderOAuthHandler *admin.QoderOAuthHandler,
 	upstreamBillingProbe *service.UpstreamBillingProbeService,
 	ollamaCloudUsage *service.OllamaCloudUsageService,
 	opencodeGoUsage *service.OpenCodeGoUsageService,
 	claudeResetCredits *service.ClaudeResetCreditService,
+	workbuddyCreditAnalytics *service.WorkbuddyCreditAnalyticsService,
 ) *AdminHandlers {
 	accountHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
 	accountHandler.SetOllamaCloudUsageService(ollamaCloudUsage)
 	accountHandler.SetOpenCodeGoUsageService(opencodeGoUsage)
 	accountHandler.SetClaudeResetCreditService(claudeResetCredits)
+	usageHandler.SetWorkbuddyCreditAnalytics(workbuddyCreditAnalytics)
 	return &AdminHandlers{
 		Dashboard:              dashboardHandler,
 		User:                   userHandler,
@@ -102,6 +105,7 @@ func ProvideAdminHandlers(
 		PlatformOps:            platformOpsHandler,
 		TraeOAuth:              traeOAuthHandler,
 		WorkbuddyOAuth:         workbuddyOAuthHandler,
+		WorkbuddyCredit:        workbuddyCreditHandler,
 		QoderOAuth:             qoderOAuthHandler,
 	}
 }
@@ -308,6 +312,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewPlatformOpsHandler,
 	admin.NewTraeOAuthHandler,
 	admin.NewWorkbuddyOAuthHandler,
+	admin.NewWorkbuddyCreditHandler,
 	admin.NewQoderOAuthHandler,
 
 	// AdminHandlers and Handlers constructors

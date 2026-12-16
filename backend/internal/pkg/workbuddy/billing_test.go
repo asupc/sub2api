@@ -313,3 +313,40 @@ func TestCheckinReceiptError(t *testing.T) {
 		t.Fatalf("success receipt must be nil, got %v", err)
 	}
 }
+
+func TestUserResourceDetailedWithExpiry_DeductionEndTimePriority(t *testing.T) {
+	fixed := time.Date(2026, 12, 16, 10, 0, 0, 0, softRateResetLoc)
+	deductionEnd := fixed.Add(6 * time.Hour)
+	payload := `{"code":0,"data":{"Response":{"Data":{"Accounts":[` +
+		`{"PackageName":"活动包","DeductionEndTime":` +
+		jsonNumberInt64(deductionEnd.UnixMilli()) +
+		`,"CycleEndTime":"2027-01-01 00:00:00","CapacityRemain":80,"CapacitySize":100}` +
+		`]}}}}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(srv)
+	c.now = func() time.Time { return fixed }
+
+	cred := cnCred()
+	cred.EnterpriseID = ""
+	b, err := c.UserResourceDetailedWithExpiry(context.Background(), cred, 48*time.Hour)
+	if err != nil {
+		t.Fatalf("UserResourceDetailedWithExpiry: %v", err)
+	}
+	if !b.EarliestExpiry.Equal(deductionEnd) {
+		t.Fatalf("EarliestExpiry = %v, want %v", b.EarliestExpiry, deductionEnd)
+	}
+	if b.Expiring != 80 {
+		t.Fatalf("Expiring = %d, want 80", b.Expiring)
+	}
+}
+
+func jsonNumberInt64(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}

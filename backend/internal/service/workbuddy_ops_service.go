@@ -15,7 +15,8 @@ package service
 //	keepalive token 保活 22     RefreshToken 空跑（企业账号同样适用）
 //	blackcat  夜猫子     23     InNightWindow 才 RunNightChats 补足差额
 //	growth    成长任务   01     AcceptPendingGrowthTasks + 内置动作（chat_5/first_buddy/black_cat）
-//	balance   余额刷新   6h     UserResourceDetailedWithExpiry → extra["wb_quota"]
+//	balance   余额刷新   30m    UserResourceDetailedWithExpiry → extra["wb_quota"]（积分中心 30m 水位）
+//	（全局）积分观测表保留清理：每日首个 tick 触发 raw→daily 降采样与过期数据清理
 //
 // 企业账号（enterprise_id 非空）无个人成长体系（签到/旅行/上报/夜猫子/成长上游一律
 // 403），growth 族任务直接跳过；keepalive/balance 正常执行。
@@ -53,6 +54,10 @@ type WorkbuddyOpsService struct {
 
 	// now 测试时钟接缝（缺省 time.Now）。
 	now func() time.Time
+
+	// 每日积分观测表保留清理的去重状态（进程内）。
+	retentionMu      sync.Mutex
+	lastRetentionDay string
 }
 
 // NewWorkbuddyOpsService 构造并自注册到平台运行器注册表；interval <= 0 时
@@ -147,8 +152,8 @@ func (s *WorkbuddyOpsService) buildTasks() []PlatformOpsTask {
 			ID:              "balance",
 			Platform:        PlatformWorkbuddy,
 			Name:            "余额刷新",
-			Interval:        6 * time.Hour,
-			IncludeDisabled: true, // 余额快照驱动 wb_no_credit 恢复判定
+			Interval:        30 * time.Minute,
+			IncludeDisabled: true, // 余额快照驱动 wb_no_credit 恢复判定与 30m 余额水位曲线
 			RunOne:          s.runBalance,
 		},
 	}
@@ -219,6 +224,10 @@ func (s *WorkbuddyOpsService) runOnce() {
 		return
 	}
 	now := s.now()
+	// 每日一次积分观测表降采样/过期清理（与账号无关，只需触发一次）。
+	if s.oauthService != nil && s.oauthService.creditAnalytics != nil {
+		s.maybeRunCreditRetention(now)
+	}
 	opsConfigs := LoadPlatformOpsTaskConfigs(context.Background(), s.settings, PlatformWorkbuddy)
 	for i := range accounts {
 		account := &accounts[i]
@@ -243,6 +252,33 @@ func (s *WorkbuddyOpsService) runOnce() {
 			// SaveOpsState 就地更新 account.Extra，同账号后续任务的到期判定
 			// 能看到本任务刚写入的 LastRun/NextRun。
 		}
+	}
+}
+
+// maybeRunCreditRetention 每日执行一次积分观测表保留清理（失败仅记日志，下个自然日重试）。
+func (s *WorkbuddyOpsService) maybeRunCreditRetention(now time.Time) {
+	if s == nil || s.oauthService == nil || s.oauthService.creditAnalytics == nil {
+		return
+	}
+	day := now.Format("2006-01-02")
+	s.retentionMu.Lock()
+	if s.lastRetentionDay == day {
+		s.retentionMu.Unlock()
+		return
+	}
+	s.lastRetentionDay = day
+	s.retentionMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	res, err := s.oauthService.creditAnalytics.RunRetention(ctx)
+	if err != nil {
+		log.Printf("[WorkbuddyOps] credit retention failed: %v", err)
+		return
+	}
+	if res.RolledSnapshots+res.DeletedRawSnapshots+res.DeletedDailySnapshots+res.DeletedHourlyRows+res.DeletedRequestCredits > 0 {
+		log.Printf("[WorkbuddyOps] credit retention done: rolled=%d raw=%d daily=%d hourly=%d req_credits=%d",
+			res.RolledSnapshots, res.DeletedRawSnapshots, res.DeletedDailySnapshots, res.DeletedHourlyRows, res.DeletedRequestCredits)
 	}
 }
 
@@ -343,7 +379,7 @@ func (s *WorkbuddyOpsService) runCheckin(ctx context.Context, account *Account) 
 		msg = "今日已签到"
 	} else {
 		// 签到成功：刷新余额（失败不影响签到结果，只记日志）。
-		if snapshot, qerr := s.oauthService.QueryWorkbuddyQuota(ctx, account.ID); qerr != nil {
+		if snapshot, qerr := s.oauthService.QueryWorkbuddyQuotaWithSource(ctx, account.ID, "checkin", "每日签到"); qerr != nil {
 			log.Printf("[WorkbuddyOps] checkin quota refresh account %d failed: %v", account.ID, qerr)
 		} else if snapshot != nil {
 			log.Printf("[WorkbuddyOps] checkin ok account %d remain=%d", account.ID, snapshot.Remain)
@@ -490,7 +526,7 @@ func (s *WorkbuddyOpsService) runGrowth(ctx context.Context, account *Account) (
 
 // runBalance 余额刷新：查上游积分 → extra["wb_quota"] 快照 + wb_no_credit 恢复判定。
 func (s *WorkbuddyOpsService) runBalance(ctx context.Context, account *Account) (string, error) {
-	snapshot, err := s.oauthService.QueryWorkbuddyQuota(ctx, account.ID)
+	snapshot, err := s.oauthService.QueryWorkbuddyQuotaWithSource(ctx, account.ID, "balance_sync", "定时余额刷新")
 	if err != nil {
 		return "", err
 	}
@@ -556,7 +592,7 @@ func (s *WorkbuddyOpsService) runCompensation(ctx context.Context, account *Acco
 	note := fmt.Sprintf("领取补偿 %d 积分（截止 %s）", credit, st.EndTime)
 	log.Printf("[WorkbuddyOps] compensation account %d %s", account.ID, note)
 	// 领到积分后顺手刷新余额快照（失败不影响领取结果）。
-	if _, qerr := s.oauthService.QueryWorkbuddyQuota(ctx, account.ID); qerr != nil {
+	if _, qerr := s.oauthService.QueryWorkbuddyQuotaWithSource(ctx, account.ID, "compensation", note); qerr != nil {
 		log.Printf("[WorkbuddyOps] compensation quota refresh account %d failed: %v", account.ID, qerr)
 	}
 	return note, nil

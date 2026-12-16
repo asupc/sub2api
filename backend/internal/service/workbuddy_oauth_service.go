@@ -33,13 +33,21 @@ const workbuddyLoginSessionTTL = 15 * time.Minute
 
 // WorkbuddyOAuthService WorkBuddy 设备流登录与账号 token 刷新。
 type WorkbuddyOAuthService struct {
-	accountRepo AccountRepository
-	proxyRepo   ProxyRepository
-	refreshAPI  *OAuthRefreshAPI
-	refresher   *WorkbuddyTokenRefresher
+	accountRepo     AccountRepository
+	proxyRepo       ProxyRepository
+	refreshAPI      *OAuthRefreshAPI
+	refresher       *WorkbuddyTokenRefresher
+	creditAnalytics *WorkbuddyCreditAnalyticsService
 
 	mu       sync.Mutex
 	sessions map[string]*workbuddyLoginSession // state → 会话
+}
+
+// SetCreditAnalyticsService 注入 WorkBuddy 积分中心观测服务（用于余额刷新写入水位与流水）。
+func (s *WorkbuddyOAuthService) SetCreditAnalyticsService(svc *WorkbuddyCreditAnalyticsService) {
+	if s != nil {
+		s.creditAnalytics = svc
+	}
 }
 
 // workbuddyLoginSession 一次设备授权的进程内会话（持有各自代理的 DeviceLogin）。

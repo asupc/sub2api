@@ -109,6 +109,7 @@ var ProviderSet = wire.NewSet(
 	NewUserPlatformQuotaRepository,     // T14: user × platform quota
 	NewUserPlatformQuotaServiceAdapter, // T14: adapter → service.UserPlatformQuotaRepository
 	NewAccountDailyCreditRepository,    // 二开：qoder/workbuddy 每日积分消耗累计
+	NewWorkbuddyCreditRepository,       // 二开：WorkBuddy 积分中心观测存储
 
 	// Cache implementations
 	NewGatewayCache,
