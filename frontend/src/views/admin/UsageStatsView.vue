@@ -73,6 +73,18 @@
                 </div>
               </div>
 
+              <RouterLink
+                v-if="wbCreditsTotal > 0"
+                :to="{ path: '/admin/credits', query: { tab: 'consumption' } }"
+                class="rounded-xl bg-amber-50/80 dark:bg-amber-950/30 px-3.5 py-1.5 border border-amber-200/70 dark:border-amber-900/50 shadow-2xs hover:border-amber-400 transition-colors"
+                title="点击查看 WorkBuddy 积分消耗分析"
+              >
+                <span class="text-[10px] font-medium text-amber-700 dark:text-amber-300">WorkBuddy 实测积分 →</span>
+                <div class="text-base font-bold text-amber-600 dark:text-amber-400 tabular-nums leading-tight mt-0.5">
+                  {{ wbCreditsTotal >= 100 ? wbCreditsTotal.toFixed(1) : wbCreditsTotal.toFixed(2) }}
+                </div>
+              </RouterLink>
+
               <div class="flex items-center gap-2.5 rounded-xl bg-slate-50/80 dark:bg-dark-700/60 px-3 py-2 border border-slate-200/60 dark:border-dark-700 text-xs shadow-2xs">
                 <div class="flex items-center gap-1" :title="`平均耗时: ${formatDuration(stats?.average_duration_ms)}`">
                   <span class="text-[10px] text-slate-400">平均耗时</span>
@@ -343,6 +355,7 @@ type ModelDistributionSource = 'requested' | 'upstream' | 'mapping'
 type EndpointSource = 'inbound' | 'upstream' | 'path'
 
 const stats = ref<AdminUsageStatsResponse | null>(null)
+const wbCreditsTotal = ref(0)
 const trendData = ref<TrendDataPoint[]>([])
 const requestedModelStats = ref<ModelStat[]>([])
 const upstreamModelStats = ref<ModelStat[]>([])
@@ -656,9 +669,24 @@ const invalidateModelStatsCache = () => {
   loadedModelSources.value.mapping = false
 }
 
+const loadWorkbuddyCredits = async () => {
+  try {
+    const res = await adminAPI.credits.getConsumption({
+      start_date: startDate.value,
+      end_date: endDate.value,
+      granularity: 'day',
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    })
+    wbCreditsTotal.value = res?.kpi?.total_credits || 0
+  } catch {
+    wbCreditsTotal.value = 0
+  }
+}
+
 const refreshAll = () => {
   invalidateModelStatsCache()
   void loadStats()
+  void loadWorkbuddyCredits()
   void loadModelStats(modelDistributionSource.value)
   void loadChartData()
   void loadRanking()

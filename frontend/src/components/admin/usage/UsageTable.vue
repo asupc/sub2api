@@ -234,6 +234,16 @@
           </div>
         </template>
 
+        <template #cell-upstream_credits="{ row }">
+          <span
+            v-if="row.upstream_credits != null && row.upstream_credits > 0"
+            class="font-mono text-sm font-medium text-teal-600 dark:text-teal-400 tabular-nums"
+          >
+            {{ row.upstream_credits >= 100 ? row.upstream_credits.toFixed(1) : row.upstream_credits.toFixed(2) }}
+          </span>
+          <span v-else class="text-xs text-gray-400 dark:text-gray-500">-</span>
+        </template>
+
         <template #cell-cost="{ row }">
           <div class="text-sm">
             <div class="flex items-center gap-1.5">

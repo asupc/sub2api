@@ -170,6 +170,7 @@ export default {
     batchImage: '批量生图',
     usage: '使用记录',
     usageStats: '用量统计',
+    creditCenter: '积分中心',
     affiliate: '邀请返利',
     affiliateManagement: '邀请返利',
     affiliateInviteRecords: '邀请记录',

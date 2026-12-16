@@ -31,6 +31,7 @@ import adminComplianceAPI from './compliance'
 import auditAPI from './audit'
 import pluginsAPI from './plugins'
 import platformOpsAPI from './platformOps'
+import creditsAPI from './credits'
 
 /**
  * Unified admin API object for convenient access
@@ -63,7 +64,8 @@ export const adminAPI = {
   compliance: adminComplianceAPI,
   audit: auditAPI,
   plugins: pluginsAPI,
-  platformOps: platformOpsAPI
+  platformOps: platformOpsAPI,
+  credits: creditsAPI
 }
 
 export {
@@ -94,7 +96,8 @@ export {
   adminComplianceAPI,
   auditAPI,
   pluginsAPI,
-  platformOpsAPI
+  platformOpsAPI,
+  creditsAPI
 }
 
 export default adminAPI

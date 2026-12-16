@@ -700,6 +700,7 @@ const adminNavItems = computed((): NavItem[] => {
     },
     { path: '/admin/usage-stats', label: t('nav.usageStats'), icon: ChartIcon },
     { path: '/admin/usage', label: t('nav.usage'), icon: ChartIcon },
+    { path: '/admin/credits', label: t('nav.creditCenter'), icon: CreditCardIcon },
     { path: '/admin/audit-logs', label: t('nav.auditLogs'), icon: ShieldIcon, hideInSimpleMode: true }
   ]
 

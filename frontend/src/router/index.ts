@@ -431,6 +431,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/credits',
+    name: 'AdminCredits',
+    component: () => import('@/views/admin/CreditCenterView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'WorkBuddy 积分中心',
+      titleKey: 'admin.credits.title',
+      descriptionKey: 'admin.credits.description'
+    }
+  },
+  {
     path: '/admin/usage',
     name: 'AdminUsage',
     component: () => import('@/views/admin/UsageView.vue'),
