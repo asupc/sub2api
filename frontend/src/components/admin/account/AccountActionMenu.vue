@@ -55,6 +55,13 @@
                 {{ t('admin.accounts.refreshToken') }}
               </button>
             </template>
+            <!-- WorkBuddy OAuth 账号：走专属设备授权弹窗原地重新授权（不落回 Claude 授权链接）。 -->
+            <template v-if="isWorkbuddyOAuth && !isShadow">
+              <button @click="$emit('reauth', account); $emit('close')" class="flex w-full items-center gap-2 px-3.5 py-1.5 text-xs text-blue-600 hover:bg-gray-100 dark:hover:bg-dark-700" data-testid="workbuddy-reauth-entry">
+                <Icon name="link" size="sm" />
+                {{ t('admin.accounts.reAuthorize') }}
+              </button>
+            </template>
             <button v-if="isOpenAIOAuthParent" @click="$emit('create-spark-shadow', account); $emit('close')" class="flex w-full items-center gap-2 px-3.5 py-1.5 text-xs text-amber-600 hover:bg-gray-100 dark:hover:bg-dark-700">
               <Icon name="sparkles" size="sm" />
               {{ t('admin.accounts.createSparkShadow') }}
@@ -165,6 +172,8 @@ const isOpsPlatform = computed(() =>
 const isSourceIntegratedPlatform = computed(() =>
   props.account?.platform === 'workbuddy' || props.account?.platform === 'qoder' || props.account?.platform === 'trae'
 )
+// WorkBuddy OAuth 账号支持原地重新授权（设备授权弹窗），其它 source-integrated 平台仍不支持。
+const isWorkbuddyOAuth = computed(() => props.account?.platform === 'workbuddy' && props.account?.type === 'oauth')
 // 主视图 / 运营任务子视图；菜单每次打开都回到主视图。
 const view = ref<'main' | 'ops'>('main')
 // 影子账号(链接型,持 parent_account_id)不持凭据、type 不可变,凭据/隐私类操作对其无效。

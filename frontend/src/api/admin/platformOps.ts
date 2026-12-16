@@ -189,6 +189,26 @@ export async function workbuddyRefreshToken(accountId: number): Promise<Account>
   return data
 }
 
+export interface WorkbuddyReauthorizeRequest {
+  state?: string
+  credentials?: Record<string, unknown>
+}
+
+/**
+ * POST /admin/workbuddy/accounts/:id/reauthorize — 重新授权已有账号。
+ * 以新的设备授权凭据覆盖认证字段、保留运营字段，并清除错误/恢复调度。
+ */
+export async function workbuddyReauthorizeAccount(
+  accountId: number,
+  payload: WorkbuddyReauthorizeRequest
+): Promise<Account> {
+  const { data } = await apiClient.post<Account>(
+    `/admin/workbuddy/accounts/${accountId}/reauthorize`,
+    payload
+  )
+  return data
+}
+
 /** GET /admin/workbuddy/accounts/:id/quota — 查积分余额（落 extra.wb_quota） */
 export async function workbuddyQueryQuota(accountId: number): Promise<WorkbuddyQuotaSnapshot> {
   const { data } = await apiClient.get<WorkbuddyQuotaSnapshot>(
@@ -332,6 +352,7 @@ export default {
   workbuddyLoginPoll,
   workbuddyCreateFromOAuth,
   workbuddyRefreshToken,
+  workbuddyReauthorizeAccount,
   workbuddyQueryQuota,
   qoderLoginStart,
   qoderLoginPoll,

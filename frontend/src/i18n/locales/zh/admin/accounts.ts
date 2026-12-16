@@ -1660,7 +1660,16 @@ export default {
           advanced: '版本覆盖（可选）',
           overridesNeedCredentials: '该次授权未取回完整凭据，无法应用版本覆盖；请改用 JSON 凭据导入。',
           create: '创建账号',
-          createFailed: '创建 WorkBuddy 账号失败'
+          createFailed: '创建 WorkBuddy 账号失败',
+          reauthorize: '重新授权',
+          reauthorizing: '授权更新中...',
+          reauthTitle: '重新授权 WorkBuddy 账号',
+          reauthDesc: '重新完成授权后，将更新该账号的登录凭据并自动清除错误、恢复调度，保留模型映射等配置。',
+          reauthFlowDesc: '打开授权链接并登录，系统每 3 秒自动检测授权状态，完成后点击下方按钮更新账号凭据。',
+          reauthorizedHint: '授权完成，点击下方按钮更新账号凭据。',
+          reauthJsonDesc: '粘贴新获取的 WorkBuddy 凭据 JSON（含 access_token / refresh_token 等字段）以更新账号。',
+          reauthSuccess: '账号重新授权成功',
+          reauthFailed: '重新授权 WorkBuddy 账号失败'
         },
         // Qoder specific
         qoder: {
