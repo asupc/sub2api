@@ -1152,10 +1152,14 @@ func TestNormalizeAnthropicHistoryToolInputUnwrapsDoubleEncoding(t *testing.T) {
 	if got != `{"path":"/tmp/a","limit":10}` {
 		t.Fatalf("got %q", got)
 	}
-	// 普通对象保持原样（字节级不变）。
-	raw = json.RawMessage(`{"path":"/tmp/a"}`)
-	if got := normalizeAnthropicHistoryToolInput(raw); got != `{"path":"/tmp/a"}` {
-		t.Fatalf("object got %q", got)
+	for _, tc := range []struct{ input, want string }{
+		{`{"path":"/tmp/a"}`, `{"path":"/tmp/a"}`},
+		{`"{\"z\":9007199254740993, \"a\":1e400}"`, `{"z":9007199254740993, "a":1e400}`},
+		{`"\"[9007199254740993]\""`, `[9007199254740993]`},
+		{`"{broken"`, `{broken`},
+		{`"\"plain text\""`, `"plain text"`},
+	} {
+		require.Equal(t, tc.want, normalizeAnthropicHistoryToolInput(json.RawMessage(tc.input)), "input: %s", tc.input)
 	}
 }
 
@@ -1163,12 +1167,15 @@ func TestNormalizeAnthropicHistoryToolInputUnwrapsDoubleEncoding(t *testing.T) {
 // {"value": ...}，否则 Anthropic 客户端拿到非法 input。
 func TestNormalizeAnthropicToolUseInputWrapsNonObject(t *testing.T) {
 	cases := map[string]string{
-		`"hello"`:  `{"value":"hello"}`,
-		`[1,2]`:    `{"value":[1,2]}`,
-		`42`:       `{"value":42}`,
-		`{}`:       `{}`,
-		`not json`: `{}`,
-		``:         `{}`,
+		`"hello"`:                    `{"value":"hello"}`,
+		`[1,2]`:                      `{"value":[1,2]}`,
+		`"[9007199254740993,1e400]"`: `{"value":[9007199254740993,1e400]}`,
+		`{"id":9007199254740993}`:    `{"id":9007199254740993}`,
+		`{} []`:                      `{}`,
+		`42`:                         `{"value":42}`,
+		`{}`:                         `{}`,
+		`not json`:                   `{}`,
+		``:                           `{}`,
 	}
 	for input, want := range cases {
 		if got := string(normalizeAnthropicToolUseInput("Bash", input)); got != want {

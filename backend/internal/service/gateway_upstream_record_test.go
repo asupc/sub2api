@@ -5,6 +5,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -112,4 +113,38 @@ func TestForwardAsAnthropicRawCCBridgeRecordsMappedModel(t *testing.T) {
 
 	require.Equal(t, "/v1/chat/completions", GetActualOpenAIUpstreamEndpoint(c))
 	require.Equal(t, normalizeOpenAIModelForUpstream(account, "deepseek-chat"), c.GetString(OpsUpstreamModelKey))
+}
+
+func TestForwardAsAnthropicRawCCBridgePreservesHistoricalToolArguments(t *testing.T) {
+	upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewBufferString(`{"id":"chatcmpl-test","model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1}}`)),
+	}}}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	account := &Account{ID: 703, Platform: PlatformDeepseek, Type: AccountTypeAPIKey, Concurrency: 1, Credentials: map[string]any{
+		"api_key": "sk-test", "api_protocol": APIProtocolChatCompletions, "account_mode": AccountModePayG, "base_url": "http://chat.example",
+	}}
+	body := []byte(`{"model":"deepseek-chat","max_tokens":32,"messages":[{"role":"user","content":"look up this item"},{"role":"assistant","content":[{"type":"tool_use","id":"call_lookup","name":"lookup","input":"{\"z\":9007199254740993,\"a\":1}"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_lookup","content":"found"}]}]}`)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	_, err := svc.ForwardAsAnthropic(c.Request.Context(), c, account, body, "", "")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Contains(t, recorder.Body.String(), `"text":"done"`)
+	require.Len(t, upstream.requestBodies, 1)
+	var sent struct {
+		Messages []struct {
+			ToolCalls []struct {
+				Function struct{ Arguments string }
+			} `json:"tool_calls"`
+		}
+	}
+	require.NoError(t, json.Unmarshal(upstream.requestBodies[0], &sent))
+	require.Len(t, sent.Messages, 3)
+	require.Len(t, sent.Messages[1].ToolCalls, 1)
+	require.Equal(t, `{"z":9007199254740993,"a":1}`, sent.Messages[1].ToolCalls[0].Function.Arguments)
 }

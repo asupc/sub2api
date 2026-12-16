@@ -11,10 +11,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -155,6 +157,11 @@ func (f *platformScopedSchedulerCache) GetSnapshot(_ context.Context, bucket ser
 
 func newCompositePoolMessagesHarness(t *testing.T, accounts []*service.Account) *compositePoolMessagesHarness {
 	t.Helper()
+	return newCompositePoolMessagesHarnessWithHTTP(t, accounts, false)
+}
+
+func newCompositePoolMessagesHarnessWithHTTP(t *testing.T, accounts []*service.Account, realHTTP bool) *compositePoolMessagesHarness {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	groupID := int64(41011)
@@ -166,6 +173,11 @@ func newCompositePoolMessagesHarness(t *testing.T, accounts []*service.Account) 
 	usageRepo := &compositePoolUsageLogRepo{}
 	openAIUpstream := &compositePoolFakeUpstream{}
 	gwUpstream := &compositePoolFakeUpstream{}
+	var openAITransport service.HTTPUpstream = openAIUpstream
+	if realHTTP {
+		cfg.Security.URLAllowlist.AllowInsecureHTTP = true // loopback test server
+		openAITransport = repository.NewHTTPUpstream(cfg)
+	}
 
 	schedulerCache := &platformScopedSchedulerCache{fakeSchedulerCache{accounts: accounts}}
 	schedulerSnapshot := service.NewSchedulerSnapshotService(schedulerCache, nil, nil, nil, nil)
@@ -194,7 +206,7 @@ func newCompositePoolMessagesHarness(t *testing.T, accounts []*service.Account) 
 		nil, nil,
 		billingService,
 		nil, nil,
-		openAIUpstream,                          // httpUpstream：委派链假上游
+		openAITransport,                         // httpUpstream：委派链上游
 		service.NewDeferredService(nil, nil, 0), // deferredService：SIMPLE 模式入账后登记 last_used
 		nil, nil, nil, nil, nil, nil, nil,
 	)
@@ -227,10 +239,14 @@ func (h *compositePoolMessagesHarness) newRequest(t *testing.T, path, body strin
 	c, _ := gin.CreateTestContext(rec)
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	ctx := service.WithCompositeCandidatePlatforms(context.Background(), platforms)
-	ctx = context.WithValue(ctx, ctxkey.Group, h.group)
-	req = req.WithContext(ctx)
 	c.Request = req
+	h.setRequestIdentity(c, platforms...)
+	return c, rec
+}
+
+func (h *compositePoolMessagesHarness) setRequestIdentity(c *gin.Context, platforms ...string) {
+	ctx := service.WithCompositeCandidatePlatforms(c.Request.Context(), platforms)
+	c.Request = c.Request.WithContext(context.WithValue(ctx, ctxkey.Group, h.group))
 
 	apiKey := &service.APIKey{
 		ID:      41012,
@@ -242,7 +258,6 @@ func (h *compositePoolMessagesHarness) newRequest(t *testing.T, path, body strin
 	}
 	c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
 	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: apiKey.UserID, Concurrency: 10})
-	return c, rec
 }
 
 func poolMessagesBody() string {
@@ -340,6 +355,63 @@ func TestCompositePoolMessagesDelegatesPureOpenAIFamilyAccount(t *testing.T) {
 	require.Equal(t, "my-model", logs[0].Model, "公开请求模型作为计费/展示模型记录")
 	require.NotNil(t, logs[0].UpstreamModel)
 	require.Equal(t, "kimi-k3", *logs[0].UpstreamModel)
+}
+
+// Exercise both directions of the bridge over loopback HTTP. Auth and the
+// scheduler snapshot are supplied by the harness; neither hop calls a live API.
+func TestCompositePoolMessagesToolArgumentsHTTPRoundTrip(t *testing.T) {
+	upstreamCalls := make(chan compositePoolUpstreamCall, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "cannot read request", http.StatusBadRequest)
+			return
+		}
+		select {
+		case upstreamCalls <- compositePoolUpstreamCall{Path: r.URL.Path, Body: body}:
+		default:
+			http.Error(w, "unexpected extra request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-roundtrip","model":"kimi-k3","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_next","type":"function","function":{"name":"lookup","arguments":"{\"id\":9007199254740993,\"bound\":1e400}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":7}}`)
+	}))
+	defer upstream.Close()
+
+	account := poolKimiAccount(41109, 41011, 0)
+	account.Credentials["base_url"] = upstream.URL + "/v1"
+	h := newCompositePoolMessagesHarnessWithHTTP(t, []*service.Account{account}, true)
+	router := gin.New()
+	router.POST("/v1/messages", func(c *gin.Context) {
+		h.setRequestIdentity(c, service.PlatformKimi)
+		h.handler.Messages(c)
+	})
+	gateway := httptest.NewServer(router)
+	defer gateway.Close()
+
+	const body = `{"model":"my-model","max_tokens":64,"messages":[{"role":"user","content":"look up this item"},{"role":"assistant","content":[{"type":"tool_use","id":"call_lookup","name":"lookup","input":"{\"z\":9007199254740993, \"a\":1e400}"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_lookup","content":"found"}]}]}`
+	client := gateway.Client()
+	client.Timeout = 5 * time.Second
+	resp, err := client.Post(gateway.URL+"/v1/messages", "application/json", strings.NewReader(body))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	responseBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%s", responseBody)
+
+	select {
+	case call := <-upstreamCalls:
+		require.Equal(t, "/v1/chat/completions", call.Path)
+		require.Equal(t, `{"z":9007199254740993, "a":1e400}`, gjson.GetBytes(call.Body, "messages.1.tool_calls.0.function.arguments").String())
+		require.Equal(t, "call_lookup", gjson.GetBytes(call.Body, "messages.2.tool_call_id").String())
+	default:
+		t.Fatal("upstream did not receive a Chat Completions request")
+	}
+	require.Equal(t, "tool_use", gjson.GetBytes(responseBody, "stop_reason").String())
+	require.Equal(t, "tool_use", gjson.GetBytes(responseBody, "content.0.type").String())
+	require.Equal(t, "call_next", gjson.GetBytes(responseBody, "content.0.id").String())
+	require.Equal(t, "9007199254740993", gjson.GetBytes(responseBody, "content.0.input.id").Raw)
+	require.Equal(t, "1e400", gjson.GetBytes(responseBody, "content.0.input.bound").Raw)
 }
 
 // 池选中多协议账号（adaptive，Anthropic 协议 base 可解析）：走既有 generic Forward
