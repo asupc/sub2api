@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 )
@@ -42,14 +43,17 @@ const (
 	// 盲盒走 /v2 前缀形态（hub do_buddy_open 原文 CHAT_BASE +
 	// "/v2/activity/growth/buddy/{quota,open}"，与 tasks 族同形、与 travel 族
 	// 的裸路径形态不同，实测两种前缀并存）。
-	buddyQuotaPath = "/v2/activity/growth/buddy/quota"
-	buddyOpenPath  = "/v2/activity/growth/buddy/open"
+	buddyQuotaPath     = "/v2/activity/growth/buddy/quota"
+	buddyOpenPath      = "/v2/activity/growth/buddy/open"
 	streakPath         = "/activity/growth/streak"
 	streakRedeemPath   = "/activity/growth/redeem"
 	lotterySummaryPath = "/activity/growth/lottery/summary"
 	lotteryDrawPath    = "/activity/growth/lottery/draw"
 	heatmapPath        = "/activity/growth/heatmap"
 	makeupCardUsePath  = "/activity/growth/makeup-cards/use"
+	// 签到活动状态（与 daily-checkin 同族；W11）。
+	checkinActivityPath   = "/billing/meter/checkin-activity-status"
+	checkinActivityPathV2 = "/v2/billing/meter/checkin-activity-status"
 )
 
 // reportPath 对话活跃上报通道（billingBase 域，实测）。
@@ -434,20 +438,47 @@ func (c *Client) RunTravelRound(ctx context.Context, cred Credentials) (string, 
 		if err != nil {
 			return "", fmt.Errorf("travel claim record=%d: %w", ts.RecordID, err)
 		}
-		return fmt.Sprintf("claim ok record=%d reward=%d", ts.RecordID, reward), nil
+		msg := fmt.Sprintf("claim ok record=%d reward=%d", ts.RecordID, reward)
+		// 领奖成功即回到 idle：此刻开盲盒不会覆盖任何未领的旅行记录（W7）。
+		if note := c.openBlindBoxQuiet(ctx, cred); note != "" {
+			msg += "; " + note
+		}
+		return msg, nil
 	case TravelStateIdle:
+		// 先开盒再派出：派出生效后本轮不再开盒（下一轮状态已是 traveling）。
+		blindNote := c.openBlindBoxQuiet(ctx, cred)
 		if ts.DailyLimitReached {
+			if blindNote != "" {
+				return "skip (daily limit reached); " + blindNote, nil
+			}
 			return "skip (daily limit reached)", nil
 		}
 		if err := c.TravelDepart(ctx, cred, TravelLocationID); err != nil {
 			return "", fmt.Errorf("travel depart: %w", err)
 		}
-		return fmt.Sprintf("depart ok location=%d", TravelLocationID), nil
+		msg := fmt.Sprintf("depart ok location=%d", TravelLocationID)
+		if blindNote != "" {
+			msg += "; " + blindNote
+		}
+		return msg, nil
 	case TravelStateTraveling:
 		return fmt.Sprintf("skip (traveling record=%d)", ts.RecordID), nil
 	default:
 		return fmt.Sprintf("skip (unknown state %q)", ts.State), nil
 	}
+}
+
+// openBlindBoxQuiet 在旅行 idle 时开盲盒（W7：仅在 idle / 领奖成功后调用）。
+// 失败不阻断旅行动作，返回可读附注（无开盒返回空串）。
+func (c *Client) openBlindBoxQuiet(ctx context.Context, cred Credentials) string {
+	opened, buddy, err := c.RunBuddyOpen(ctx, cred)
+	if err != nil {
+		return fmt.Sprintf("blindbox error: %v", err)
+	}
+	if opened > 0 {
+		return fmt.Sprintf("blindbox ×%d（%s）", opened, buddy)
+	}
+	return ""
 }
 
 // adoptBuddy 领养链路：report（解锁前置）→ agreement → buddy/first。
@@ -483,11 +514,15 @@ func (c *Client) adoptBuddy(ctx context.Context, cred Credentials) (string, erro
 
 // StreakFull 连登完整状态（GET /activity/growth/streak）。
 type StreakFull struct {
-	Streak struct {
+	// LaunchDate 活动上线日（YYYY-MM-DD）：补签窗口硬下界。
+	LaunchDate string `json:"launch_date"`
+	Streak     struct {
 		Days              int    `json:"days"`
 		MonthTotalDays    int    `json:"month_total_days"`
 		NextTier          string `json:"next_tier"`
 		NextTierRemaining int    `json:"next_tier_remaining"`
+		// MakeupDates 已补登日期（YYYY-MM-DD）：是历史记录，不是待办清单。
+		MakeupDates []string `json:"makeup_dates"`
 	} `json:"streak"`
 	MakeupCards struct {
 		Balance int `json:"balance"`
@@ -853,6 +888,163 @@ func (c *Client) HeatmapYesterdayMissed(ctx context.Context, cred Credentials) (
 		}
 	}
 	return false, nil
+}
+
+// makeupLaunchFloor 官方成长中心活动起始日（补签硬地板，与 launch_date 取大）。
+const makeupLaunchFloor = "2026-06-17"
+
+// makeupDate 校验 YYYY-MM-DD 并原样返回；格式不对返回 false。
+func makeupDate(s string) (string, bool) {
+	if len(s) != 10 {
+		return "", false
+	}
+	if _, err := time.Parse("2006-01-02", s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// HeatmapBrokenDates 返回可补签的断登日期（升序，W8 对齐官方 canMakeup 窗口）：
+// 同一自然月、今天之前、不早于 max(月初, launch_date, 2026-06-17)，
+// 且不在 streak.makeup_dates 里。launch_date 缺失/格式错或 makeup_dates 格式异常
+// 返回错误，一张卡都不花。
+func (c *Client) HeatmapBrokenDates(ctx context.Context, cred Credentials, full *StreakFull) ([]string, error) {
+	if full == nil {
+		return nil, fmt.Errorf("heatmap: 缺少连登状态，无法确定补签窗口")
+	}
+	launch, ok := makeupDate(strings.TrimSpace(full.LaunchDate))
+	if !ok {
+		return nil, fmt.Errorf("heatmap: launch_date 缺失或格式无效（%q），不猜补签窗口", full.LaunchDate)
+	}
+	madeUp := make(map[string]bool, len(full.Streak.MakeupDates))
+	for _, raw := range full.Streak.MakeupDates {
+		d, ok := makeupDate(strings.TrimSpace(raw))
+		if !ok {
+			return nil, fmt.Errorf("heatmap: makeup_dates 里 %q 格式无效", raw)
+		}
+		madeUp[d] = true
+	}
+	data, err := c.growthJSON(ctx, cred, http.MethodGet, heatmapPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Today struct {
+			Date string `json:"date"`
+		} `json:"today"`
+		Cells []struct {
+			Date  string `json:"date"`
+			Score int    `json:"score"`
+		} `json:"cells"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Today.Date) < 10 {
+		return nil, fmt.Errorf("heatmap 缺 today.date（结构未知，不敢猜窗口）")
+	}
+	today, ok := makeupDate(resp.Today.Date[:10])
+	if !ok {
+		return nil, fmt.Errorf("heatmap today.date 格式无效（%q）", resp.Today.Date)
+	}
+	floor := today[:8] + "01"
+	if launch > floor {
+		floor = launch
+	}
+	if makeupLaunchFloor > floor {
+		floor = makeupLaunchFloor
+	}
+	var out []string
+	for _, cell := range resp.Cells {
+		if len(cell.Date) < 10 {
+			continue
+		}
+		d, ok := makeupDate(cell.Date[:10])
+		if !ok {
+			continue
+		}
+		if cell.Score == 0 && d >= floor && d < today && !madeUp[d] {
+			out = append(out, d)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// AutoMakeupMissed 本月漏签且有补签卡时自动补签（W8，从最近一天往回补，
+// 最多补到卡用光；无效契约/查询失败静默跳过，不花卡）。
+func (c *Client) AutoMakeupMissed(ctx context.Context, cred Credentials) ([]string, error) {
+	full, err := c.GrowthStreakFull(ctx, cred)
+	if err != nil || full == nil || full.MakeupCards.Balance <= 0 {
+		return nil, err
+	}
+	broken, err := c.HeatmapBrokenDates(ctx, cred, full)
+	if err != nil || len(broken) == 0 {
+		return nil, err
+	}
+	limit := full.MakeupCards.Balance
+	if limit > len(broken) {
+		limit = len(broken)
+	}
+	var applied []string
+	for i := 0; i < limit; i++ {
+		d := broken[len(broken)-1-i]
+		if err := c.UseMakeupCard(ctx, cred, d); err != nil {
+			return applied, err
+		}
+		applied = append(applied, d)
+	}
+	return applied, nil
+}
+
+// CheckinActivity 签到活动状态（POST /billing/meter/checkin-activity-status）。
+type CheckinActivity struct {
+	Active         bool   `json:"active"`
+	TodayCheckedIn bool   `json:"today_checked_in"`
+	StreakDays     int64  `json:"streak_days"`
+	DailyCredit    int64  `json:"daily_credit"`
+	TodayCredit    int64  `json:"today_credit"`
+	EndTime        string `json:"end_time"`
+}
+
+// CheckinActivityClosed 报告活动是否可证明已结束：active=false 且 end_time
+// 已过（按 UTC+8 墙钟，纯日期按当天 23:59:59 有效）。其余一律 fail-open。
+func CheckinActivityClosed(act CheckinActivity, now time.Time) bool {
+	if act.Active {
+		return false
+	}
+	end := strings.TrimSpace(act.EndTime)
+	if end == "" {
+		return false
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02"} {
+		t, err := time.ParseInLocation(layout, end, softRateResetLoc)
+		if err != nil {
+			continue
+		}
+		if layout == "2006-01-02" {
+			t = t.Add(24*time.Hour - time.Second)
+		}
+		return now.In(softRateResetLoc).After(t)
+	}
+	return false
+}
+
+// GetCheckinActivityStatus 查签到活动状态（只读，W11）。
+func (c *Client) GetCheckinActivityStatus(ctx context.Context, cred Credentials) (CheckinActivity, error) {
+	paths := []string{checkinActivityPathV2}
+	if cred.IsGlobal() {
+		paths = []string{checkinActivityPath, checkinActivityPathV2}
+	}
+	data, err := c.billingMeterJSON(ctx, cred, paths, http.MethodPost, map[string]any{})
+	if err != nil {
+		return CheckinActivity{}, err
+	}
+	var st CheckinActivity
+	if err := json.Unmarshal(data, &st); err != nil {
+		return CheckinActivity{}, err
+	}
+	return st, nil
 }
 
 // UseMakeupCard 对指定日期使用补签卡（保住连登连续天数；无卡返回业务错误）。
@@ -1222,29 +1414,29 @@ func (c *Client) mpEventBase(cred Credentials) map[string]any {
 		uid16 = uid16[:16]
 	}
 	return map[string]any{
-		"timestamp":     c.Now().UnixMilli(),
-		"ideType":       "WorkBuddy_MP",
-		"ideVersion":    "2.4.0",
-		"extName":       "workbuddy-mp",
-		"extVersion":    "2.4.0",
-		"product":       "SaaS",
-		"ideName":       "wx_app_cloud",
-		"platform":      "mini_program",
-		"source":        "mini_program",
-		"os":            "android",
-		"osVersion":     "14",
-		"arch":          "arm64",
-		"machineId":     "mp-" + uid16,
-		"timezone":      "Asia/Shanghai",
-		"userId":        uid,
-		"userNickname":  cred.Nickname,
+		"timestamp":    c.Now().UnixMilli(),
+		"ideType":      "WorkBuddy_MP",
+		"ideVersion":   "2.4.0",
+		"extName":      "workbuddy-mp",
+		"extVersion":   "2.4.0",
+		"product":      "SaaS",
+		"ideName":      "wx_app_cloud",
+		"platform":     "mini_program",
+		"source":       "mini_program",
+		"os":           "android",
+		"osVersion":    "14",
+		"arch":         "arm64",
+		"machineId":    "mp-" + uid16,
+		"timezone":     "Asia/Shanghai",
+		"userId":       uid,
+		"userNickname": cred.Nickname,
 	}
 }
 
 // reportMPEvents 小程序口径事件批量上报（hub report_mp_events）：每条事件
 // 叠加 mpEventBase 底座（事件字段覆盖同名字段），POST /v2/report（billing 域，
 // 与桌面口径 ReportChatActivity 同端点），叠加小程序产品头族
-//（X-Client-Product: workbuddy-mp / X-Client-Platform: mp-weixin /
+// （X-Client-Product: workbuddy-mp / X-Client-Platform: mp-weixin /
 // X-Platform: wechatmp）。doJSON 校验信封 code==0。
 func (c *Client) reportMPEvents(ctx context.Context, cred Credentials, events []map[string]any) error {
 	base := c.mpEventBase(cred)
@@ -1317,8 +1509,8 @@ func mpTaskEvents(code string, need int, now time.Time) []map[string]any {
 				"parentConversationId": cid, "conversationId": cid,
 				"messageId": fmt.Sprintf("msg-%d-%d", now.UnixMilli(), i),
 				"agentName": "mp", "agentType": "main",
-				"codebuddy.session_id":                cid,
-				"codebuddy.conversation_request_id":   rid,
+				"codebuddy.session_id":              cid,
+				"codebuddy.conversation_request_id": rid,
 			}
 			if code == "Sequential_Tasks_5" {
 				ev["requestModelId"] = "glm-5.2"
@@ -1430,8 +1622,8 @@ func (c *Client) RunBuddyOpen(ctx context.Context, cred Credentials) (int, strin
 		return 0, "", fmt.Errorf("buddy quota: %w", err)
 	}
 	var quota struct {
-		Affordable  int64 `json:"affordable"`
-		MaxOpenCnt  int64 `json:"max_open_count"`
+		Affordable int64 `json:"affordable"`
+		MaxOpenCnt int64 `json:"max_open_count"`
 	}
 	if err := json.Unmarshal(data, &quota); err != nil {
 		return 0, "", fmt.Errorf("buddy quota parse: %w", err)

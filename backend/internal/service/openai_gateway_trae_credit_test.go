@@ -32,6 +32,7 @@ type traeCreditRepo struct {
 	errors      map[int64]string
 	cleared     map[int64]bool
 	schedulable map[int64]bool
+	rateLimited map[int64]time.Time
 	extras      map[int64]map[string]any
 }
 
@@ -40,6 +41,7 @@ func newTraeCreditRepo() *traeCreditRepo {
 		errors:      map[int64]string{},
 		cleared:     map[int64]bool{},
 		schedulable: map[int64]bool{},
+		rateLimited: map[int64]time.Time{},
 		extras:      map[int64]map[string]any{},
 	}
 }
@@ -63,6 +65,13 @@ func (r *traeCreditRepo) SetSchedulable(_ context.Context, id int64, schedulable
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.schedulable[id] = schedulable
+	return nil
+}
+
+func (r *traeCreditRepo) SetRateLimited(_ context.Context, id int64, resetAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rateLimited[id] = resetAt
 	return nil
 }
 

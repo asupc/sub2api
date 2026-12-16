@@ -61,8 +61,8 @@ func TestCheckinClaimRequestAndParse(t *testing.T) {
 	if capture.method != http.MethodPost || capture.path != "/trae/api/v2/ug/checkin_credits/claim" {
 		t.Errorf("请求 = %s %s", capture.method, capture.path)
 	}
-	if capture.body != "{}" {
-		t.Errorf("body = %q, want {}", capture.body)
+	if capture.body != `{"req_source":1}` {
+		t.Errorf("body = %q, want {\"req_source\":1}", capture.body)
 	}
 	if got := capture.header.Get("Authorization"); got != "Cloud-IDE-JWT jwt-1" {
 		t.Errorf("Authorization = %q", got)

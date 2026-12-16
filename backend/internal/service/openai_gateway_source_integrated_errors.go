@@ -57,6 +57,9 @@ func (s *OpenAIGatewayService) handleSourceIntegratedUpstreamError(
 		if rejected := traeToolSchemaRejectionFromHTTP(respBody); rejected != nil {
 			return true, markCCPlatformError(c, rejected)
 		}
+		if handled, err := s.handleTraeUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg); handled {
+			return true, err
+		}
 	}
 	return false, nil
 }

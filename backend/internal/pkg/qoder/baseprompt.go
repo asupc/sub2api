@@ -87,26 +87,8 @@ func pySlice(s string, start, end int) string {
 // 出站提示词脱敏（qoder_proxy.py L2296-2337：过滤常见客户端指纹串）
 // ---------------------------------------------------------------------------
 
-var sanitizeFeatures = []string{
-	"x-anthropic-billing-header",
-	"cc_entrypoint=",
-	"You are Claude Code, Anthropic's official CLI for Claude",
-	"You are a coding agent running in the Codex CLI",
-	"github.com/anthropics/",
-}
-
-var sanitizeRewrites = [][2]string{
-	{"You are Claude Code, Anthropic's official CLI for Claude",
-		"You are Claude Code, Anthropic's official CLI tool for Claude"},
-	{"You are a coding agent running in the Codex CLI, a terminal-based coding assistant.",
-		"You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant."},
-}
-
-var (
-	sanitizeHdrRe     = regexp.MustCompile(`(?i)x-anthropic-billing-header:[^;\r\n]*;?\s*`)
-	sanitizeBareHdrRe = regexp.MustCompile(`(?i)x-anthropic-billing-header`)
-	sanitizeKVRe      = regexp.MustCompile(`(?i)\bcc_[a-z0-9_]+=[^;\r\n]*;?\s*`)
-)
+// sanitizeFeatures / sanitizeRewrites / 指纹正则由 sanitize_rules_generated.go
+// 从 Trae outbound::sanitize 字节级提取（与 WorkBuddy / Trae 共用同一张表）。
 
 // hasFingerprint 报告文本是否携带客户端指纹串。
 func hasFingerprint(text string) bool {
@@ -118,16 +100,24 @@ func hasFingerprint(text string) bool {
 			return true
 		}
 	}
-	return sanitizeBareHdrRe.MatchString(text)
+	return sanitizeBareHdrRe.MatchString(text) ||
+		sanitizeHarnessIdentityRe.MatchString(text) ||
+		sanitizeZcodeIdentityRe.MatchString(text)
 }
 
-// SanitizeText 出站文本脱敏（sanitize_text L2323-2337）。
+// SanitizeText 出站文本脱敏（与 WorkBuddy / Trae 出站共用同一张表）。
 func SanitizeText(text string) string {
 	if text == "" || !hasFingerprint(text) {
 		return text
 	}
 	for _, rw := range sanitizeRewrites {
 		text = strings.ReplaceAll(text, rw[0], rw[1])
+	}
+	if sanitizeHarnessIdentityRe.MatchString(text) {
+		text = sanitizeHarnessIdentityRe.ReplaceAllString(text, sanitizeHarnessIdentityReplacement)
+	}
+	if sanitizeZcodeIdentityRe.MatchString(text) {
+		text = sanitizeZcodeIdentityRe.ReplaceAllString(text, sanitizeZcodeIdentityReplacement)
 	}
 	text = sanitizeHdrRe.ReplaceAllString(text, "")
 	if strings.Contains(text, "cc_") {
@@ -139,7 +129,7 @@ func SanitizeText(text string) string {
 			}
 		}
 	}
-	text = sanitizeBareHdrRe.ReplaceAllString(text, "x-anthropic-billing-hdr")
+	text = sanitizeBareHdrRe.ReplaceAllString(text, sanitizeBareHeaderReplacement)
 	return pyStrip(text)
 }
 
@@ -651,7 +641,7 @@ var deepseekModelKeys = map[string]bool{"dmodel": true, "dfmodel": true}
 // （STRUCTURED_TOOL_HISTORY_WHITELIST L4878；前缀匹配、大小写不敏感）。
 // issue #60 follow-up：DeepSeek 的上游 key 是 dfmodel（显示名 DeepSeek-V4-Flash），
 // 只写 "deepseek" 匹配不到 → auto 一直文本化，模型照抄伪协议，两个都保留。
-var structuredToolHistoryWhitelist = []string{"qwen", "glm", "gm4", "gm5", "deepseek", "dfmodel"}
+var structuredToolHistoryWhitelist = []string{"qwen", "glm", "gm4", "gm5", "deepseek", "dfmodel", "minimax", "mmodel"}
 
 // structuredToolHistoryEnv 结构化直传开关的三态环境变量名（L3377）。
 const structuredToolHistoryEnv = "QD_STRUCTURED_TOOL_HISTORY"

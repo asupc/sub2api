@@ -538,14 +538,15 @@ func traeRandomUUID() string {
 	return fmt.Sprintf("%s-%s-%s-%s-%s", hexed[0:8], hexed[8:12], hexed[12:16], hexed[16:20], hexed[20:32])
 }
 
-// TraeTokenRefresher 实现 TokenRefresher / OAuthRefreshExecutor：JWT 到期前
-// 30 分钟触发后台刷新。
+// TraeTokenRefresher 实现 TokenRefresher / OAuthRefreshExecutor：JWT 剩余
+// 240h 内触发后台刷新（T1）：JWT 寿命 336h，refresh_token 闲置约 7 天失效，
+// 提前 240h 让轮换节奏约 96h，保留约 3 天余量。
 type TraeTokenRefresher struct {
 	oauthService *TraeOAuthService
 }
 
 // traeTokenRefreshLead 是 JWT 到期前的提前刷新窗口。
-const traeTokenRefreshLead = 30 * time.Minute
+const traeTokenRefreshLead = 240 * time.Hour
 
 // NewTraeTokenRefresher 构造 trae token 刷新器。
 func NewTraeTokenRefresher(oauthService *TraeOAuthService) *TraeTokenRefresher {
@@ -563,7 +564,7 @@ func (r *TraeTokenRefresher) CanRefresh(account *Account) bool {
 		strings.TrimSpace(account.GetCredential("refresh_token")) != ""
 }
 
-// NeedsRefresh JWT 到期前 30 分钟内需要刷新；expires_at 缺失视为需要。
+// NeedsRefresh JWT 剩余 240h 内需要刷新；expires_at 缺失视为需要。
 func (r *TraeTokenRefresher) NeedsRefresh(account *Account, _ time.Duration) bool {
 	expiresAt := account.GetCredentialAsTime("expires_at")
 	if expiresAt == nil {

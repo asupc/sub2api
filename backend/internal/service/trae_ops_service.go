@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -178,25 +179,265 @@ func traeOpsTaskDue(task PlatformOpsTask, entry OpsStateEntry, now time.Time, lo
 	return false
 }
 
-// runCheckin 每日签到：预检（已签直接成功）→ claim。业务性失败（重复签到 /
-// 套餐限制）按成功记账，其余报错交退避。
+// traeCheckinTerminalKey 当日签到终态在 account.extra 中的键。
+const traeCheckinTerminalKey = "trae_checkin_terminal"
+
+// traeCheckinTerminal 记录当日签到终态（done / ineligible），同日后续运行直接短路。
+type traeCheckinTerminal struct {
+	Date         string `json:"date"`
+	State        string `json:"state"`
+	Code         int64  `json:"code"`
+	Message      string `json:"message"`
+	DeviceSource string `json:"device_source,omitempty"`
+	Credits      int64  `json:"credits,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	RecordedAt   string `json:"recorded_at,omitempty"`
+}
+
+// loadTraeCheckinTerminal 从 account.extra 读取签到终态（缺失/非法返回 nil）。
+func loadTraeCheckinTerminal(account *Account) *traeCheckinTerminal {
+	if account == nil || account.Extra == nil {
+		return nil
+	}
+	value, ok := account.Extra[traeCheckinTerminalKey]
+	if !ok || value == nil {
+		return nil
+	}
+	if terminal, ok := value.(*traeCheckinTerminal); ok {
+		return terminal
+	}
+	blob, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	var terminal traeCheckinTerminal
+	if err := json.Unmarshal(blob, &terminal); err != nil {
+		return nil
+	}
+	if terminal.Date == "" || terminal.State == "" {
+		return nil
+	}
+	return &terminal
+}
+
+// saveTraeCheckinTerminal 落盘当日签到终态（best-effort：失败只记日志，不影响签到结果）。
+func saveTraeCheckinTerminal(ctx context.Context, repo AccountRepository, account *Account, terminal traeCheckinTerminal) {
+	if account == nil {
+		return
+	}
+	if account.Extra == nil {
+		account.Extra = make(map[string]any)
+	}
+	account.Extra[traeCheckinTerminalKey] = terminal
+	if repo == nil {
+		return
+	}
+	blob, err := json.Marshal(terminal)
+	if err != nil {
+		return
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(blob, &raw); err != nil {
+		return
+	}
+	if err := repo.UpdateExtra(ctx, account.ID, map[string]any{traeCheckinTerminalKey: raw}); err != nil {
+		log.Printf("[TraeOps] account %d 保存签到终态失败: %v", account.ID, err)
+	}
+}
+
+// clearTraeCheckinTerminal 清除账号当日签到终态（手动解除错误 / 重置时调用）。
+func clearTraeCheckinTerminal(ctx context.Context, repo AccountRepository, account *Account) {
+	if account == nil {
+		return
+	}
+	if account.Extra != nil {
+		delete(account.Extra, traeCheckinTerminalKey)
+	}
+	if repo == nil {
+		return
+	}
+	if err := repo.UpdateExtra(ctx, account.ID, map[string]any{traeCheckinTerminalKey: nil}); err != nil {
+		log.Printf("[TraeOps] account %d 清除签到终态失败: %v", account.ID, err)
+	}
+}
+
+// traeCheckinToday 返回账号运营时区的本地日期字符串。
+func traeCheckinToday(account *Account) string {
+	return time.Now().In(platformOpsTimezone(account)).Format("2006-01-02")
+}
+
+// traeAccountSharedDevice 判断账号存储的设备号是否被同变体其它 Trae 账号共用
+// （icube-dc 是机器级设备号，多账号共享同一 x-device-id 会被上游按设备限签）。
+// 列表查询失败时按「不共享」处理，避免误伤正常签到。
+func (s *TraeOpsService) traeAccountSharedDevice(ctx context.Context, account *Account, creds *trae.Credentials) bool {
+	if account == nil || creds == nil || s.accountRepo == nil {
+		return false
+	}
+	stored := strings.TrimSpace(account.GetCredential("device_id"))
+	if stored == "" {
+		return false
+	}
+	variant := creds.Variant
+	accounts, err := s.accountRepo.ListByPlatform(ctx, PlatformTrae)
+	if err != nil {
+		log.Printf("[TraeOps] account %d 查询同平台账号失败（跳过共享设备判定）: %v", account.ID, err)
+		return false
+	}
+	for i := range accounts {
+		other := &accounts[i]
+		if other.ID == account.ID {
+			continue
+		}
+		if strings.TrimSpace(other.GetCredential("variant")) != variant {
+			continue
+		}
+		if strings.TrimSpace(other.GetCredential("device_id")) == stored {
+			return true
+		}
+	}
+	return false
+}
+
+// runCheckin 每日签到（源 checkin.rs 三态语义）：
+//  1. 同日已落终态（done / ineligible）直接短路，不再请求上游；
+//  2. 预检 checked_in=true → done 终态（已签）；
+//  3. claim（体 {"req_source":1}）：
+//     - 9095 → done；9074 → ineligible（当日不再重试）；
+//     - code=0 必须再读回 status，仅 checked_in=true 才算成功（done）；
+//     checked_in=false → ineligible；读回失败/缺失 → 失败但不落终态（可重试）；
+//     - 其它业务码沿用原有等效成功/失败分类。
 func (s *TraeOpsService) runCheckin(ctx context.Context, account *Account) (string, error) {
 	creds, client, err := s.traeClient(account)
 	if err != nil {
 		return "", err
 	}
 	variant := creds.VariantOf()
-	device := trae.DeviceIdentity{DeviceID: creds.DeviceID, MarketUserID: creds.UID}
-
-	if status, statErr := trae.CheckinStatus(ctx, client, variant, creds.JWT, device); statErr == nil &&
-		status.OK() && status.CheckedIn {
-		return "今日已签到", nil
+	today := traeCheckinToday(account)
+	if terminal := loadTraeCheckinTerminal(account); terminal != nil && terminal.Date == today {
+		if terminal.State == trae.CheckinTerminalDone {
+			if msg := strings.TrimSpace(terminal.Message); msg != "" {
+				return msg, nil
+			}
+			return "今日已签到", nil
+		}
+		return "", fmt.Errorf("今日签到不可用（%s）：%s", terminal.State, terminal.Message)
 	}
+
+	shared := s.traeAccountSharedDevice(ctx, account, creds)
+	if shared {
+		log.Printf("[TraeOps] account %d 的设备号被同变体其它账号共用，签到回落逐账号派生设备", account.ID)
+	}
+	device, deviceSource := trae.ResolveCheckinDevice(creds.UID, creds.DeviceID, shared)
+	recordedAt := time.Now().Format(time.RFC3339)
+
+	var probeCredits int64
+	if status, statErr := trae.CheckinStatus(ctx, client, variant, creds.JWT, device); statErr == nil && status.OK() {
+		probeCredits = status.Credits
+		if status.CheckedIn {
+			message := strings.TrimSpace(status.Message)
+			if message == "" {
+				message = "今日已签到"
+			}
+			saveTraeCheckinTerminal(ctx, s.accountRepo, account, traeCheckinTerminal{
+				Date:         today,
+				State:        trae.CheckinTerminalDone,
+				Code:         status.Code,
+				Message:      message,
+				DeviceSource: deviceSource,
+				Credits:      status.Credits,
+				Reason:       "precheck_checked_in",
+				RecordedAt:   recordedAt,
+			})
+			return message, nil
+		}
+	}
+
 	claim, err := trae.CheckinClaim(ctx, client, variant, creds.JWT, device)
 	if err != nil {
 		return "", err
 	}
-	if claim.OK() || traeCheckinBusinessSuccess(claim) {
+	switch {
+	case claim.HasCode && claim.Code == trae.CheckinCodeAlready:
+		credits := claim.EffectiveCredits(probeCredits)
+		message := strings.TrimSpace(claim.Message)
+		if message == "" {
+			message = "今日已签到（9095）"
+		}
+		saveTraeCheckinTerminal(ctx, s.accountRepo, account, traeCheckinTerminal{
+			Date:         today,
+			State:        trae.CheckinTerminalDone,
+			Code:         trae.CheckinCodeAlready,
+			Message:      message,
+			DeviceSource: deviceSource,
+			Credits:      credits,
+			Reason:       "9095",
+			RecordedAt:   recordedAt,
+		})
+		return message, nil
+	case claim.HasCode && claim.Code == trae.CheckinCodeDeviceRejected:
+		upstream := strings.TrimSpace(claim.Message)
+		if upstream == "" {
+			upstream = "无上游文案"
+		}
+		message := fmt.Sprintf("设备被上游拒绝（9074）：%s。当日不再重试；请确认使用客户端同一账号的 15 位设备后，次日再试。", upstream)
+		saveTraeCheckinTerminal(ctx, s.accountRepo, account, traeCheckinTerminal{
+			Date:         today,
+			State:        trae.CheckinTerminalIneligible,
+			Code:         trae.CheckinCodeDeviceRejected,
+			Message:      message,
+			DeviceSource: deviceSource,
+			Credits:      claim.EffectiveCredits(0),
+			Reason:       "9074",
+			RecordedAt:   recordedAt,
+		})
+		return "", fmt.Errorf("%s", message)
+	case claim.OK():
+		// B06：code=0 只代表 claim 被受理，必须再读回 status 且 checked_in==true 才算成功。
+		var postCheckedIn *bool
+		if readback, rbErr := trae.CheckinStatus(ctx, client, variant, creds.JWT, device); rbErr == nil && readback.OK() && readback.HasCheckedIn {
+			value := readback.CheckedIn
+			postCheckedIn = &value
+		}
+		credits := claim.EffectiveCredits(probeCredits)
+		if postCheckedIn != nil && *postCheckedIn {
+			message := strings.TrimSpace(claim.Message)
+			if message == "" {
+				message = "签到成功"
+			}
+			saveTraeCheckinTerminal(ctx, s.accountRepo, account, traeCheckinTerminal{
+				Date:         today,
+				State:        trae.CheckinTerminalDone,
+				Code:         0,
+				Message:      message,
+				DeviceSource: deviceSource,
+				Credits:      credits,
+				Reason:       "claimed",
+				RecordedAt:   recordedAt,
+			})
+			return message, nil
+		}
+		upstream := strings.TrimSpace(claim.Message)
+		if upstream == "" {
+			upstream = "（空）"
+		}
+		if postCheckedIn != nil && !*postCheckedIn {
+			message := fmt.Sprintf("claim 返回 code=0 但签到状态未翻转（checked_in=false），按未成功处理；上游 message: %s", upstream)
+			saveTraeCheckinTerminal(ctx, s.accountRepo, account, traeCheckinTerminal{
+				Date:         today,
+				State:        trae.CheckinTerminalIneligible,
+				Code:         0,
+				Message:      message,
+				DeviceSource: deviceSource,
+				Credits:      credits,
+				Reason:       "status_not_flipped",
+				RecordedAt:   recordedAt,
+			})
+			return "", fmt.Errorf("%s", message)
+		}
+		return "", fmt.Errorf("claim 返回 code=0 但签到状态读回失败/缺失，无法确认成功，按未成功处理（不重复 claim）；上游 message: %s", upstream)
+	}
+
+	if traeCheckinBusinessSuccess(claim) {
 		if msg := strings.TrimSpace(claim.Message); msg != "" {
 			return msg, nil
 		}

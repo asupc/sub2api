@@ -45,6 +45,12 @@ import (
 // 不用 /console/chat/completions——该路径挂腾讯云 WAF body 内容规则）。
 const workbuddyChatEndpointPath = "/v2/chat/completions"
 
+// 11-128「请求被拦截，请重新发送」的同号同 body 重发预算（400ms/800ms 退避）。
+var (
+	workbuddyAdvisoryResendMax  = 2
+	workbuddyAdvisoryResendBase = 400 * time.Millisecond
+)
+
 // workbuddyRateLimitFallbackCooldown 限流无重置线索时的本地冷却兜底；
 // workbuddyRateLimitCooldownCap 有线索（resetAt/Retry-After）时的封顶。
 const (
@@ -114,8 +120,8 @@ func workbuddyEnsureConsoleSystem(body []byte) []byte {
 // 归一 / prompt_cache_key）+ global 兜底 system + max_tokens 缺省兜底。
 // conversationID 留空：CC 漏斗的 body 不携带会话标识，cache key 回落按账号 uid
 // 派生（源项目同款回落）。
-func prepareWorkbuddyForwardBody(cred workbuddy.Credentials, account *Account, body []byte) []byte {
-	prepared := workbuddy.PrepareChatBody(cred, body, "")
+func prepareWorkbuddyForwardBody(cred workbuddy.Credentials, account *Account, body []byte, sessionKey string) []byte {
+	prepared := workbuddy.PrepareChatBodyWithSession(cred, body, "", sessionKey)
 	if cred.IsGlobal() {
 		prepared = workbuddyEnsureConsoleSystem(prepared)
 	}
@@ -217,7 +223,14 @@ func workbuddyFillDefaultMaxTokens(account *Account, body []byte) []byte {
 // 均被 Header.Set 覆盖为官方桌面端形态。账号 user_agent 凭证可显式覆盖整串 UA
 // （优先级：credentials.user_agent > openai user_agent 覆写 > 默认三段式）。
 // 放在账号级 header_overrides 之前应用，保持运营覆写的最高优先级。
-func applyWorkbuddyChatTransport(req *http.Request, account *Account) error {
+func workbuddySessionKey(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	return workbuddy.SessionKeyFromHeader(c.Request.Header.Get(workbuddy.SessionHeader))
+}
+
+func applyWorkbuddyChatTransport(req *http.Request, account *Account, sessionKey string) error {
 	cred, err := parseWorkbuddyCredentials(account)
 	if err != nil {
 		return fmt.Errorf("parse workbuddy credentials: %w", err)
@@ -230,7 +243,11 @@ func applyWorkbuddyChatTransport(req *http.Request, account *Account) error {
 	// ConversationID 透传优先：CC 白名单不含该头，客户端未给就不伪造；
 	// ConversationRequestID 是聚合主键（必发），每条出站消息独立生成。
 	req.Header.Del("Authorization")
-	workbuddy.ChatHeaders(req, cred, workbuddy.ChatMeta{ConversationRequestID: workbuddy.NewMessageID()})
+	workbuddy.ChatHeaders(req, cred, workbuddy.ChatMeta{
+		ConversationID:        sessionKey,
+		CacheKeyID:            sessionKey,
+		ConversationRequestID: workbuddy.NewMessageID(),
+	})
 	return nil
 }
 
@@ -466,6 +483,76 @@ func (s *OpenAIGatewayService) wrapWorkbuddyChatResponse(resp *http.Response, st
 // 上游错误 → 账号状态映射。
 // ---------------------------------------------------------------------------
 
+// resendWorkbuddyAdvisoryBlocks 同账号同 body 重发「建议重发」型 11-128 拦截，
+// 最多 workbuddyAdvisoryResendMax 次。非建议重发的 400 不改写响应体直接返回。
+func (s *OpenAIGatewayService) resendWorkbuddyAdvisoryBlocks(
+	ctx context.Context,
+	req *http.Request,
+	proxyURL string,
+	account *Account,
+	body []byte,
+	resp *http.Response,
+	err error,
+) (*http.Response, error) {
+	for attempt := 0; attempt < workbuddyAdvisoryResendMax && err == nil && resp != nil && resp.StatusCode == http.StatusBadRequest; attempt++ {
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			resp.ContentLength = int64(len(raw))
+			return resp, nil
+		}
+		if !workbuddy.IsAdvisoryBlock(string(raw)) {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			resp.ContentLength = int64(len(raw))
+			return resp, nil
+		}
+		delay := workbuddyAdvisoryResendBase * time.Duration(attempt+1)
+		slog.Warn("workbuddy advisory block (11-128), resending same body on same account",
+			"account_id", account.ID, "attempt", attempt+1, "max", workbuddyAdvisoryResendMax, "delay", delay)
+		if serr := sleepWithContext(ctx, delay); serr != nil {
+			return nil, serr
+		}
+		retryReq := req.Clone(req.Context())
+		retryReq.Body = io.NopCloser(bytes.NewReader(body))
+		retryReq.ContentLength = int64(len(body))
+		resp, err = s.doOpenAIUpstream(retryReq, proxyURL, account)
+	}
+	return resp, err
+}
+
+// normalizeWorkbuddyEmptyChoicesSSELine 给带 `choices: []` 的纯 usage 帧补一个
+// 空 delta choice（不带 finish_reason），避免严格客户端判「no choices in chunk」。
+// 仅处理 choices 键存在且为空数组的数据行，其余行逐字节原样返回。
+func normalizeWorkbuddyEmptyChoicesSSELine(line string) string {
+	payload, ok := extractOpenAISSEDataLine(line)
+	if !ok {
+		return line
+	}
+	trimmed := strings.TrimSpace(payload)
+	if trimmed == "" || trimmed == "[DONE]" || !strings.Contains(trimmed, `"choices"`) {
+		return line
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(trimmed), &obj) != nil {
+		return line
+	}
+	rawChoices, has := obj["choices"]
+	if !has {
+		return line
+	}
+	choices, _ := rawChoices.([]any)
+	if len(choices) > 0 {
+		return line
+	}
+	obj["choices"] = []any{map[string]any{"index": 0, "delta": map[string]any{}}}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return line
+	}
+	return "data: " + string(out)
+}
+
 // handleWorkbuddyUpstreamError 处理 workbuddy 平台的 >=400 上游响应。
 // 返回 (handled, failoverErr)：handled=false 表示该类别未接管，调用方继续走
 // 既有通用 failover 链（5xx / not_found / WAF / 内容策略 / 参数错误等）；
@@ -480,6 +567,30 @@ func (s *OpenAIGatewayService) handleWorkbuddyUpstreamError(
 	upstreamMsg string,
 	upstreamModel string,
 ) (bool, *UpstreamFailoverError) {
+	if resp != nil && resp.StatusCode == http.StatusBadRequest && workbuddy.IsAdvisoryBlock(string(respBody)) {
+		// 同号同 body 重发预算耗尽仍是「建议重发」拦截：请求/渠道级反滥用暂停，
+		// 不冷却、不换号、不喂连败，直接 400 带提示回客户端。
+		hint := "upstream channel check rejected this request (11-128) even after automatic resends; retry the turn — switching accounts will not help"
+		msg := strings.TrimSpace(upstreamMsg)
+		if msg == "" {
+			msg = "upstream blocked the request (channel verification, 11-128)"
+		}
+		msg = msg + " — " + hint
+		if raw, merr := json.Marshal(map[string]any{
+			"error": map[string]any{
+				"message": msg,
+				"type":    "invalid_request_error",
+				"code":    "channel_verification_blocked",
+			},
+		}); merr == nil {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			resp.ContentLength = int64(len(raw))
+			resp.Header.Set("Content-Type", "application/json")
+		}
+		slog.Warn("workbuddy advisory block exhausted resends (no punishment, no rotate)",
+			"account_id", account.ID, "status", resp.StatusCode, "message", upstreamMsg)
+		return true, nil
+	}
 	kind := workbuddy.ClassifyError(resp.StatusCode, respBody)
 	return s.applyWorkbuddyUpstreamErrorKind(ctx, c, account, kind, resp, respBody, upstreamMsg, upstreamModel)
 }

@@ -890,7 +890,7 @@ type CampaignItem struct {
 	BenefitKind            string          `json:"benefit_kind"`
 	BenefitAmount          int             `json:"benefit_amount"`
 	RequiredAchievementKey string          `json:"required_achievement_key"`
-	AchievementCompleted   bool            `json:"achievement_completed"`
+	AchievementCompleted   *bool           `json:"achievement_completed"`
 	UnavailableReason      string          `json:"unavailable_reason"`
 	Placements             json.RawMessage `json:"placements,omitempty"`
 }
@@ -1000,7 +1000,7 @@ func normalizeCampaignItem(c map[string]any) CampaignItem {
 		item.RequiredAchievementKey = v
 	}
 	if v, ok := c["achievementCompleted"].(bool); ok {
-		item.AchievementCompleted = v
+		item.AchievementCompleted = &v
 	}
 	item.UnavailableReason = strOf(c, "unavailableReason")
 	if benefit, ok := c["benefit"].(map[string]any); ok {
@@ -1421,14 +1421,12 @@ func (c *Client) CampaignCheckin(ctx context.Context, in CampaignCheckinInput) (
 		if status != "CLAIMABLE" {
 			// 不可领取但并非"与我们无关"：名额发完/成就未完成如实报出，
 			// 其它已知失败原因（风控/活动未开始等）归错误而不是伪装成「新人任务」
-			//（qoder2api-hub 958f14f / issue #167）。
-			// （Go 的 AchievementCompleted 无法区分缺失与 false，只取
-			// unavailable_reason 主判定路径，漏分的条目与 Python 一样不领取。）
-			switch reason {
-			case "REDEMPTION_CODE_OUT_OF_STOCK":
+			//（qoder2api-hub 958f14f / issue #167 / 27a3ca4）。
+			switch {
+			case reason == "REDEMPTION_CODE_OUT_OF_STOCK":
 				out.Pending = append(out.Pending, label)
 				hasPending = true
-			case "ACHIEVEMENT_NOT_COMPLETED":
+			case campaignNeedsAchievement(item):
 				out.Locked = append(out.Locked, label)
 				hasLocked = true
 			default:
@@ -1540,8 +1538,29 @@ func campaignCheckinMessage(out *CampaignCheckinOutcome) string {
 	case len(out.Locked) > 0:
 		return "需先在官方桌面端完成新人任务后可领：" + strings.Join(out.Locked, "、")
 	default:
-		return "当前账号暂无可领取的官方活动"
+		return "当前账号暂无可领取的官方活动。" + campaignDesktopLoginHint
 	}
+}
+
+// campaignDesktopLoginHint 新人权益/活动未展示时的桌面端引导（27a3ca4）。
+const campaignDesktopLoginHint = "若仅在网页注册且从未登录，请用同一账号登录最新版 Qoder 官方桌面端，确认新人权益与活动后再刷新；实际资格和积分以上游为准。"
+
+// campaignNeedsAchievement 只按上游明确证据判断活动是否卡在成就门槛
+// （campaign_needs_achievement 27a3ca4）：缺字段不等于新人任务未完成。
+func campaignNeedsAchievement(item CampaignItem) bool {
+	reason := strings.ToUpper(item.UnavailableReason)
+	status := strings.ToUpper(item.ClaimStatus)
+	if status == "CLAIMED" || status == "CLAIMABLE" {
+		return false
+	}
+	if reason != "" {
+		return reason == "ACHIEVEMENT_NOT_COMPLETED"
+	}
+	if status == "ACHIEVEMENT_NOT_COMPLETED" {
+		return true
+	}
+	return strings.TrimSpace(item.RequiredAchievementKey) != "" &&
+		item.AchievementCompleted != nil && !*item.AchievementCompleted
 }
 
 // campaignLabel 活动展示名：官方中文标题优先，其次 key，最后 id

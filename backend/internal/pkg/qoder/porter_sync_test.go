@@ -503,7 +503,7 @@ func TestGuardNamelessToolCallsBuffersUntilName(t *testing.T) {
 	}
 }
 
-func TestGuardNamelessToolCallsDowngradesUnnamed(t *testing.T) {
+func TestGuardNamelessToolCallsFailsClosed(t *testing.T) {
 	src := FramesOf(
 		rawFrame(t, map[string]any{"tool_calls": []any{map[string]any{
 			"index": 0, "function": map[string]any{"arguments": `{"a":1}`},
@@ -511,16 +511,16 @@ func TestGuardNamelessToolCallsDowngradesUnnamed(t *testing.T) {
 		rawFrame(t, map[string]any{}, "tool_calls", nil),
 	)
 	frames, err := collectFrames(t, GuardNamelessToolCalls(src))
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatalf("unnamed tool call must fail closed, got frames=%q", frames)
+	}
+	if !strings.Contains(err.Error(), "missing_tool_name") {
+		t.Fatalf("error must carry missing_tool_name: %v", err)
 	}
 	for _, f := range frames {
 		if strings.Contains(string(f), `"tool_calls"`) {
-			t.Fatalf("unnamed tool call must be dropped: %s", f)
+			t.Fatalf("unnamed tool call must not be emitted: %s", f)
 		}
-	}
-	if len(frames) != 1 || !strings.Contains(string(frames[0]), `"finish_reason":"stop"`) {
-		t.Fatalf("finish_reason must downgrade to stop: %q", frames)
 	}
 }
 

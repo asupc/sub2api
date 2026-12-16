@@ -1693,10 +1693,11 @@ func (h *heartbeatIter) Next() ([]byte, error) {
 // 收尾仍不完整就抛 "tool call delta is missing id or name"，整轮作废。
 //   - name 未到 -> 扣住 arguments，不发这一条；
 //   - name 到   -> 立刻发「id + name + 攒下的 arguments」一次；
-//   - 流结束仍无名 -> 丢弃，并把 finish_reason: tool_calls 降级为 stop。
+//   - 流结束仍无名 -> 明确协议失败（missing_tool_name），绝不降级为正常 stop。
 type namelessToolGuard struct {
 	src     FrameIter
 	pending map[int]*namelessSlot
+	failErr error
 }
 
 type namelessSlot struct {
@@ -1714,14 +1715,35 @@ func GuardNamelessToolCalls(src FrameIter) FrameIter {
 
 func (g *namelessToolGuard) Next() ([]byte, error) {
 	for {
+		if g.failErr != nil {
+			err := g.failErr
+			g.failErr = nil
+			return nil, err
+		}
 		frame, err := g.src.Next()
+		if err == io.EOF {
+			if g.hasUnopened() {
+				return nil, fmt.Errorf("qoder: missing_tool_name — stream ended with unnamed tool call(s); failing the turn closed")
+			}
+			return nil, io.EOF
+		}
 		if err != nil {
 			return nil, err
 		}
 		if out, emit := g.rewrite(frame); emit {
 			return out, nil
 		}
+		if g.failErr != nil {
+			err := g.failErr
+			g.failErr = nil
+			return nil, err
+		}
 		// 整帧只有无名 tool_calls：扣住不再下发，继续取下一帧。
+		if g.src == nil {
+			return nil, io.EOF
+		}
+		// 若 rewrite 没产出也没报错，继续读下一帧。
+		continue
 	}
 }
 
@@ -1757,7 +1779,8 @@ func (g *namelessToolGuard) rewrite(frame []byte) ([]byte, bool) {
 	tcs, _ := delta["tool_calls"].([]any)
 	if len(tcs) == 0 {
 		if truthy(fin) && g.hasUnopened() {
-			return rebuildChoiceFrame(payload, idx, map[string]any{}, "stop"), true
+			g.failErr = fmt.Errorf("qoder: missing_tool_name — tool call finished without a name; failing the turn closed")
+			return nil, false
 		}
 		return frame, true
 	}
@@ -1834,6 +1857,10 @@ func (g *namelessToolGuard) rewrite(frame []byte) ([]byte, bool) {
 		if k != "tool_calls" {
 			body[k] = v
 		}
+	}
+	if truthy(fin) && g.hasUnopened() {
+		g.failErr = fmt.Errorf("qoder: missing_tool_name — tool call finished without a name; failing the turn closed")
+		return nil, false
 	}
 	if len(forwarded) > 0 {
 		body["tool_calls"] = forwarded
@@ -1926,7 +1953,7 @@ func (g *truncatedArgsGuard) Next() ([]byte, error) {
 					continue
 				}
 				g.failErr = fmt.Errorf(
-					"qoder: stream ended without finish_reason and tool call %q has incomplete JSON arguments (%d chars) — failing the stream closed",
+					"qoder: truncated_arguments — stream ended without finish_reason and tool call %q has incomplete JSON arguments (%d chars) — failing the stream closed",
 					call.name, len(args))
 				err = g.failErr
 				g.failErr = nil
@@ -2145,6 +2172,138 @@ func (g *unstructuredEchoGuard) observe(frame []byte) {
 }
 
 // ---------------------------------------------------------------------------
+// 空回合守卫（移植 qoder2api-hub fa0feaf / issue #181）
+// ---------------------------------------------------------------------------
+
+// emptyTurnGuard 在流末校验本轮是否真的产出了可见正文或可执行工具调用：
+// 只有思考 / 完全空 / finish=tool_calls 却无调用都不算成功完成，必须 fail-closed，
+// 否则 ZCode 这类客户端只能显示「无文本、无工具、无用量」。
+type emptyTurnGuard struct {
+	src            FrameIter
+	seen           bool
+	visible        bool
+	hasCall        bool
+	reasoningChars int
+	finish         string
+	done           bool
+	failErr        error
+}
+
+// GuardEmptyToolTurn 包装帧迭代器，流末拒绝思考-only / 空响应 / 缺失工具调用。
+func GuardEmptyToolTurn(src FrameIter) FrameIter {
+	return &emptyTurnGuard{src: src}
+}
+
+func (g *emptyTurnGuard) Next() ([]byte, error) {
+	for {
+		if g.failErr != nil {
+			err := g.failErr
+			g.failErr = nil
+			return nil, err
+		}
+		if g.done {
+			return nil, io.EOF
+		}
+		raw, err := g.src.Next()
+		if err == io.EOF {
+			g.done = true
+			g.validate()
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		terminal := g.observe(raw)
+		if terminal {
+			g.validate()
+			if g.failErr != nil {
+				err := g.failErr
+				g.failErr = nil
+				return nil, err
+			}
+		}
+		return raw, nil
+	}
+}
+
+func (g *emptyTurnGuard) validate() {
+	if (g.finish == "tool_calls" || g.finish == "function_call") && !g.hasCall {
+		g.failErr = fmt.Errorf("qoder: missing_tool_call — finish_reason=%s but no tool call was produced; failing the turn closed", g.finish)
+		return
+	}
+	if g.seen && !g.visible && !g.hasCall && g.finish != "length" && g.finish != "content_filter" {
+		kind := "empty_tool_turn"
+		if g.reasoningChars > 0 {
+			kind = "reasoning_only"
+		}
+		g.failErr = fmt.Errorf("qoder: %s — upstream returned no visible answer and no executable tool call; failing the turn closed", kind)
+		return
+	}
+}
+
+// observe 累计可见正文 / 工具调用 / 思考字数，返回是否到达终态帧。
+func (g *emptyTurnGuard) observe(frame []byte) bool {
+	data := StripDataPrefix(string(frame))
+	if data == "" {
+		return false
+	}
+	if data == "[DONE]" {
+		return true
+	}
+	var payload map[string]any
+	if json.Unmarshal([]byte(data), &payload) != nil {
+		return false
+	}
+	terminal := false
+	for _, rawChoice := range anyList(payload["choices"]) {
+		choice, ok := rawChoice.(map[string]any)
+		if !ok {
+			continue
+		}
+		g.seen = true
+		delta, _ := choice["delta"].(map[string]any)
+		if delta != nil {
+			switch cv := delta["content"].(type) {
+			case string:
+				if strings.TrimSpace(cv) != "" {
+					g.visible = true
+				}
+			case []any:
+				for _, p := range cv {
+					if pm, ok := p.(map[string]any); ok {
+						if t, ok := pm["text"].(string); ok && strings.TrimSpace(t) != "" {
+							g.visible = true
+						}
+					}
+				}
+			}
+			if rc, ok := delta["reasoning_content"].(string); ok {
+				g.reasoningChars += len(rc)
+			}
+			for _, tcs := range anyList(delta["tool_calls"]) {
+				if tc, ok := tcs.(map[string]any); ok {
+					if fn, ok := tc["function"].(map[string]any); ok {
+						if name, _ := fn["name"].(string); name != "" {
+							g.hasCall = true
+						}
+					}
+				}
+			}
+			if fc, ok := delta["function_call"].(map[string]any); ok {
+				if name, _ := fc["name"].(string); name != "" {
+					g.hasCall = true
+				}
+			}
+		}
+		if fr, ok := choice["finish_reason"].(string); ok && fr != "" {
+			g.finish = fr
+			terminal = true
+		}
+	}
+	return terminal
+}
+
+// ---------------------------------------------------------------------------
 // 顶层转换器：私有 SSE 流 -> OpenAI chat.completion.chunk 流
 // ---------------------------------------------------------------------------
 
@@ -2193,6 +2352,8 @@ func NewChatStream(r io.Reader, opts ChatStreamOptions) FrameIter {
 	var src FrameIter = GuardTruncatedToolArgs(nameless, opts.ToolEchoLenient)
 	// hub 4be8084：正文里的具名伪工具调用必须在成功收尾前拦截。
 	src = GuardUnstructuredToolEcho(src, opts.AllowedToolNames)
+	// issue #181：思考-only / 空响应 / 缺失工具调用不得伪装成功完成。
+	src = GuardEmptyToolTurn(src)
 	if opts.HeartbeatInterval > 0 {
 		src = withHeartbeatContext(opts.Context, src, opts.HeartbeatInterval, opts.IdleLimit)
 	}
@@ -2480,31 +2641,37 @@ func AggregateStream(r io.Reader, model string, usage *UsageHolder, allowedNames
 	if len(toolCalls) == 0 && containsNamedToolEcho(msg.Content, allowedNames) {
 		return nil, fmt.Errorf("qoder: unstructured named tool-call echo — failing the turn closed")
 	}
-	// 二次防御：剔除「无函数名」的空 tool_call，防止客户端死等
-	hasCalls := false
-	for _, tc := range toolCalls {
-		if tc.Name != "" {
-			hasCalls = true
-			break
-		}
+	// 工具调用完整性校验（issue #37/#124/#181）：无名 / 非法参数 / 缺失调用都 fail-closed。
+	idxs := make([]int, 0, len(toolCalls))
+	for idx := range toolCalls {
+		idxs = append(idxs, idx)
 	}
-	if hasCalls {
-		idxs := make([]int, 0, len(toolCalls))
-		for idx, tc := range toolCalls {
-			if tc.Name != "" {
-				idxs = append(idxs, idx)
-			}
+	sort.Ints(idxs)
+	for _, idx := range idxs {
+		tc := toolCalls[idx]
+		if tc.Name == "" {
+			return nil, fmt.Errorf("qoder: missing_tool_name — aggregate tool call has no function name; failing the turn closed")
 		}
-		sort.Ints(idxs)
-		for _, idx := range idxs {
-			msg.ToolCalls = append(msg.ToolCalls, *toolCalls[idx])
+		args := strings.TrimSpace(tc.Arguments)
+		if args != "" && !json.Valid([]byte(args)) {
+			return nil, fmt.Errorf("qoder: truncated_arguments — aggregate tool call %q has invalid JSON arguments (%d chars); failing the turn closed", tc.Name, len(args))
 		}
-		if finish == "stop" {
+		msg.ToolCalls = append(msg.ToolCalls, *tc)
+	}
+	if len(msg.ToolCalls) > 0 {
+		if finish == "stop" || finish == "function_call" {
 			finish = "tool_calls"
 		}
-	} else if finish == "tool_calls" {
-		// 占位被全部过滤掉 -> 降级为正常结束，防止客户端无限挂起
-		finish = "stop"
+	} else if finish == "tool_calls" || finish == "function_call" {
+		return nil, fmt.Errorf("qoder: missing_tool_call — aggregate finish_reason=%s but no tool call was produced; failing the turn closed", finish)
+	}
+	if len(msg.ToolCalls) == 0 && strings.TrimSpace(msg.Content) == "" &&
+		finish != "length" && finish != "content_filter" {
+		kind := "empty_tool_turn"
+		if msg.ReasoningContent != "" {
+			kind = "reasoning_only"
+		}
+		return nil, fmt.Errorf("qoder: %s — aggregate response has no visible answer and no executable tool call; failing the turn closed", kind)
 	}
 	out := &AggregatedChat{
 		ID:           respID,

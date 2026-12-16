@@ -9,7 +9,6 @@ import (
 	"runtime"
 
 	cryptorand "crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	mathrand "math/rand/v2"
@@ -22,13 +21,13 @@ const (
 	// defaultClientVersionCN / defaultClientVersionGlobal 出站 WorkBuddy 桌面端
 	// 版本段，按 realm 切换（panel 2fa6876：2026-11-16 按 5.11.3 分发包复核，
 	// CN 5.11.3 / global 5.9.4）。Credentials.ClientVersion 可覆盖。
-	defaultClientVersionCN     = "5.11.3"
-	defaultClientVersionGlobal = "5.9.4"
+	defaultClientVersionCN     = "5.12.3"
+	defaultClientVersionGlobal = "5.12.4"
 	// defaultCliVersionCN / defaultCliVersionGlobal 出站 UA 中 `CLI/<ver>` 段 =
 	// 各分发包内置 @genie/agent-cli，随包走（CN 5.11.3 带 2.176.0；国际分包
 	// 最新仍 5.9.4 带 2.165.0）。Credentials.CLIVersion 可覆盖。
-	defaultCliVersionCN     = "2.176.0"
-	defaultCliVersionGlobal = "2.165.0"
+	defaultCliVersionCN     = "2.181.0"
+	defaultCliVersionGlobal = "2.181.0"
 	// defaultSDKVersion / defaultNodeVersion 桌面 chat 兼容档（WB_DESKTOP_CHAT_COMPAT）
 	// 的 x-stainless-* SDK 指纹版本（hub sdk / node，OpenAI Node SDK 6.25.0 默认值）。
 	defaultSDKVersion  = "6.25.0"
@@ -37,13 +36,14 @@ const (
 	// defaultClientIdentityPlatform / defaultClientIdentityProduct 5.11.3 桌面端
 	// X-Client-* 三头里的两段固定值（panel 96265d7，2026-11-18 真机 130 次命中无一
 	// 例外：windows / WorkBuddy）。版本段不在这里，走 clientVersion（可覆盖）。
-	defaultClientIdentityPlatform = "windows"
-	defaultClientIdentityProduct  = "WorkBuddy"
+	defaultClientIdentityPlatform      = "windows"
+	defaultClientIdentityProduct       = "WorkBuddy"
+	defaultClientIdentityProductGlobal = "workbuddy-ai"
 )
 
 // Origin/Referer 基础域（按 realm 切换）。
 const (
-	originRefererCN     = "https://www.codebuddy.cn"
+	originRefererCN     = "https://www.workbuddy.cn"
 	originRefererGlobal = "https://www.workbuddy.ai"
 )
 
@@ -56,13 +56,9 @@ func originRefererFor(c Credentials) string {
 	return originRefererCN
 }
 
-// acceptLanguageFor 按账号 realm 返回 Accept-Language：global → en-US，cn → zh-CN。
-// 官方客户端按账号域发对应语言标识，对齐避免上游风控按语言缺失误判。
+// acceptLanguageFor 官方桌面端 RPC 层不发 Accept-Language；保留历史单值 "zh"。
 func acceptLanguageFor(c Credentials) string {
-	if c.IsGlobal() {
-		return "en-US"
-	}
-	return "zh-CN"
+	return "zh"
 }
 
 // clientVersion 生效的 WorkBuddy 桌面端版本：Credentials.ClientVersion 非空则取之，
@@ -103,12 +99,13 @@ func cliVersion(c Credentials) string {
 // X-Device-Token 不在这里补：取值只有客户端 Turing SDK 能产，账号配置了
 // device_token 时由 BillingHeaders 的既有注入点带上。
 func injectClientIdentityHeaders(req *http.Request, c Credentials) {
+	product := defaultClientIdentityProduct
 	if c.IsGlobal() {
-		return
+		product = defaultClientIdentityProductGlobal
 	}
 	req.Header.Set("X-Client-Version", clientVersion(c))
 	req.Header.Set("X-Client-Platform", defaultClientIdentityPlatform)
-	req.Header.Set("X-Client-Product", defaultClientIdentityProduct)
+	req.Header.Set("X-Client-Product", product)
 }
 
 // defaultWorkBuddyUA 组装默认客户端出站 UA（官方桌面端 buildUserAgent 形状）：
@@ -137,36 +134,42 @@ func userAgent(c Credentials) string {
 	return defaultWorkBuddyUA(c)
 }
 
-// billingUA 白名单类（billing/checkin/banner）出站 UA：单段 `WorkBuddy/<clientVersion>`
-// （官方 banner 显式覆写形态，不带 CLI 段），伪造官方桌面端指纹。
-func billingUA(c Credentials) string {
-	return "WorkBuddy/" + clientVersion(c)
-}
-
-// deriveAccountStableID 按 uid + 用途盐稳定派生 36 hex 设备/会话标识。
-// 跨重启稳定（固定盐 "wb2a:"，不随进程换）、账号间互异（uid 不同则不同）、
-// 同 uid 同用途恒同值（幂等）。截 sha256 前 18 字节的 hex（36 字符）。
-//
-// 两个用途：
-//   - purpose="machine" → X-Machine-ID（设备级，跨会话稳定）
-//   - purpose="session" → X-Session-ID（账号固定会话，跨重启稳定）
-//
-// 与 X-Device-Token 并存不冲突：那是登录时上游签发的真实设备令牌（有则发，权威）；
-// 本对头是「每账号一台固定虚拟设备」的稳定指纹，防多号被上游按设备指纹缺失/漂移
-// 关联风控。两者是不同头族，官方桌面端都发。
-func deriveAccountStableID(uid, purpose string) string {
-	sum := sha256.Sum256([]byte("wb2a:" + purpose + ":" + uid))
-	return hex.EncodeToString(sum[:18]) // 36 hex chars
-}
-
-// injectAccountStableHeaders 在 req 注入 X-Machine-ID / X-Session-ID。
-// uid 为空时不注入（匿名请求无设备标识，上游不要求）。
-func injectAccountStableHeaders(req *http.Request, c Credentials) {
-	if c.UID == "" {
-		return
+// rpcUA 出站 RPC/REST 层 UA：global 首段为 slug `workbuddy-ai`，CN 为 `WorkBuddy`。
+func rpcUA(c Credentials) string {
+	if c.UserAgent != "" {
+		return c.UserAgent
 	}
-	req.Header.Set("X-Machine-ID", deriveAccountStableID(c.UID, "machine"))
-	req.Header.Set("X-Session-ID", deriveAccountStableID(c.UID, "session"))
+	brand := "WorkBuddy"
+	if c.IsGlobal() {
+		brand = "workbuddy-ai"
+	}
+	ver := clientVersion(c)
+	return brand + "/" + ver + " " + brand + "/" + ver + " CLI/" + cliVersion(c)
+}
+
+// billingUA billing 域出站 UA：桌面端 billing 层走 axios 实例。
+func billingUA(c Credentials) string {
+	if c.UserAgent != "" {
+		return c.UserAgent
+	}
+	return "axios/1.16.1"
+}
+
+// isCheckinPath 签到族（每日签到 / 签到活动状态）两条 billing 路径。
+func isCheckinPath(p string) bool {
+	return strings.HasSuffix(p, "/billing/meter/daily-checkin") ||
+		strings.HasSuffix(p, "/billing/meter/checkin-activity-status")
+}
+
+// billingUserAgentByPath 5.12.0 起 CN 签到族两条路径用客户端串 WorkBuddy/<ver>。
+func billingUserAgentByPath(req *http.Request, c Credentials) string {
+	if c.UserAgent != "" {
+		return c.UserAgent
+	}
+	if !c.IsGlobal() && req != nil && req.URL != nil && isCheckinPath(req.URL.Path) {
+		return "WorkBuddy/" + clientVersion(c)
+	}
+	return billingUA(c)
 }
 
 // CommonHeaders 设置所有 API 共享的请求头（chat/billing 域请求的基底）。
@@ -181,21 +184,10 @@ func CommonHeaders(req *http.Request, c Credentials) {
 // 没有。只影响 chat 出站；billing / refresh / 模型目录走 CommonHeaders 不变。
 func commonHeaders(req *http.Request, c Credentials, sdkProfile bool) {
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	if !sdkProfile {
-		req.Header.Set("X-Requested-With", "XMLHttpRequest")
-		origin := originRefererFor(c)
-		req.Header.Set("Origin", origin)
-		req.Header.Set("Referer", origin+"/")
-		// X-CodeBuddy-Request: 1（官方客户端风控闸门头，浏览器系请求必带）。
-		req.Header.Set("X-CodeBuddy-Request", "1")
-		req.Header.Set("Accept-Language", acceptLanguageFor(c))
-		injectAccountStableHeaders(req, c)
-	}
-	req.Header.Set("User-Agent", userAgent(c))
-	// 5.11.3 的 X-Client-* 身份头：按 realm 隔离注入（国际版不发），见
-	// injectClientIdentityHeaders。放在 commonHeaders 是为了让 chat / refresh /
-	// v3-config / console 各族一处覆盖。
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("X-Product", "SaaS")
+	req.Header.Set("Accept-Encoding", "gzip, compress, deflate, br")
+	req.Header.Set("User-Agent", rpcUA(c))
 	injectClientIdentityHeaders(req, c)
 }
 
@@ -286,6 +278,9 @@ type ChatMeta struct {
 	// 生成 32 hex 补发（2026-10-26 起恒发——国际端点收紧通道校验后，缺 X-Conversation-ID
 	// 会 400/11-128 "conversation id missing"，见 workbuddy2api-panel 7a8b7a7）。
 	ConversationID string
+	// CacheKeyID 显式会话头派生键（X-BuddyHub-Session-ID），ConversationID 缺省时
+	// 用作 X-Conversation-ID 的稳定来源（W9）。
+	CacheKeyID string
 	// ConversationRequestID X-Conversation-Request-ID / X-Root-Request-ID：聚合主键，必发。
 	ConversationRequestID string
 	// TraceID X-Trace-ID：入站透传值，空则回落 conversationRequestID。
@@ -297,46 +292,45 @@ type ChatMeta struct {
 func ChatHeaders(req *http.Request, c Credentials, meta ChatMeta) {
 	compat := desktopChatCompatEnabled()
 	commonHeaders(req, c, compat)
+	req.Header.Del("Origin")
+	req.Header.Del("Referer")
+	req.Header.Del("Accept-Language")
+	req.Header.Del("X-Machine-ID")
+	req.Header.Del("X-Session-ID")
+	req.Header.Del("Accept-Encoding")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent(c))
 	if compat {
-		// 兼容档：官方 SDK 的 Accept 是 application/json（上游仍按 stream 应答）。
-		req.Header.Set("Accept", "application/json")
 		injectSDKRuntimeHeaders(req)
 	} else {
-		// chat 流式 Accept 覆盖非流式默认。
-		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.Header.Set("X-CodeBuddy-Request", "1")
 	}
 	if c.AccessToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
 	} else {
-		req.Header.Set("X-No-Authorization", "1")
+		req.Header.Set("X-No-Authorization", "true")
 	}
 	if c.UID != "" {
 		req.Header.Set("X-User-Id", c.UID)
 	} else {
-		req.Header.Set("X-No-User-Id", "1")
+		req.Header.Set("X-No-User-Id", "true")
 	}
 	// 安全红线：绝不在 chat 请求里携带 X-Refresh-Token。
-	// 企业与域头按 realm 分发：CN 走 EnterpriseID/Domain 原样透传（缺省 X-No-*）；
-	// global 账号统一覆写为国际客户端形态（X-No-Enterprise-Id=1 声明无企业 +
-	// X-Domain=www.workbuddy.ai 声明国际版域，不回退登录会话原值）。
+	// 企业/域头：只发有值的；CN 恒发 X-Domain（auth domain 优先，否则官方默认主机）。
 	if !c.IsGlobal() {
 		if c.EnterpriseID != "" {
 			req.Header.Set("X-Enterprise-Id", c.EnterpriseID)
-		} else {
-			req.Header.Set("X-No-Enterprise-Id", "1")
 		}
-		if d := strings.TrimSpace(c.Domain); d != "" {
-			req.Header.Set("X-Domain", d)
-		} else {
-			req.Header.Set("X-No-Department-Info", "1")
+		domain := strings.TrimSpace(c.Domain)
+		if domain == "" {
+			domain = "www.workbuddy.cn"
 		}
+		req.Header.Set("X-Domain", domain)
 	} else {
-		req.Header.Set("X-No-Enterprise-Id", "1")
 		req.Header.Set("X-Domain", "www.workbuddy.ai")
 	}
-	// 用量归属头：对齐官方 WorkBuddy 桌面端指纹（上游用量归因不出现空 client 特征）。
 	injectAttribution(req, c)
-	// 设备风控头：凭证里有则注入（官方桌面端 Turing SDK 签发）。
 	if c.DeviceToken != "" {
 		req.Header.Set("X-Device-Token", c.DeviceToken)
 	}
@@ -381,6 +375,9 @@ func injectConversationHeaders(req *http.Request, meta ChatMeta, sdkProfile bool
 	}
 	messageID := NewMessageID()
 	conversationID := meta.ConversationID
+	if conversationID == "" {
+		conversationID = strings.TrimSpace(meta.CacheKeyID)
+	}
 	if conversationID == "" {
 		conversationID = NewMessageID()
 	}
@@ -446,13 +443,10 @@ func BillingHeaders(req *http.Request, c Credentials) {
 	req.Header.Set("Authorization", "Bearer "+c.AccessToken)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-CodeBuddy-Request", "1")
-	req.Header.Set("Accept-Language", acceptLanguageFor(c))
-	// UA：显式覆盖优先，否则单段 WorkBuddy/<ver>（官方桌面端 billing 形态）。
-	if c.UserAgent != "" {
-		req.Header.Set("User-Agent", c.UserAgent)
-	} else {
-		req.Header.Set("User-Agent", billingUA(c))
+	req.Header.Set("Accept-Encoding", "gzip, compress, deflate, br")
+	req.Header.Set("X-Request-ID", NewMessageID())
+	if ua := billingUserAgentByPath(req, c); ua != "" {
+		req.Header.Set("User-Agent", ua)
 	}
 	if c.UID != "" {
 		req.Header.Set("X-User-Id", c.UID)
@@ -461,24 +455,47 @@ func BillingHeaders(req *http.Request, c Credentials) {
 		req.Header.Set("X-Enterprise-Id", c.EnterpriseID)
 		req.Header.Set("X-Tenant-Id", c.EnterpriseID)
 	}
-	if d := strings.TrimSpace(c.Domain); d != "" {
-		req.Header.Set("X-Domain", d)
+	domain := strings.TrimSpace(c.Domain)
+	if domain == "" {
+		if c.IsGlobal() {
+			domain = "www.workbuddy.ai"
+		} else {
+			domain = "www.codebuddy.cn"
+		}
 	}
+	req.Header.Set("X-Domain", domain)
 	if c.DeviceToken != "" {
 		req.Header.Set("X-Device-Token", c.DeviceToken)
 	}
-	// X-Client-* 身份头：billing 真机同样带（resource-summary 全有），与 RPC 层同
-	// 口径按 realm 隔离。
 	injectClientIdentityHeaders(req, c)
 }
 
 // RefreshHeaders refresh 端点专属头（X-Refresh-Token 只允许出现在这里）。
 func RefreshHeaders(req *http.Request, c Credentials) {
 	CommonHeaders(req, c)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("X-Refresh-Token", c.RefreshToken)
 	if c.EnterpriseID != "" {
 		req.Header.Set("X-Enterprise-Id", c.EnterpriseID)
 	}
-	// X-Auth-Refresh-Source 对齐官方客户端 refresh 渠道标识 "plugin"。
 	req.Header.Set("X-Auth-Refresh-Source", "plugin")
+	req.Header.Set("X-Product", "SaaS")
+	if c.AccessToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
+	} else {
+		req.Header.Set("X-No-Authorization", "true")
+	}
+	req.Header.Set("X-Request-ID", NewMessageID())
+	if c.UID != "" {
+		req.Header.Set("X-User-Id", c.UID)
+	}
+	domain := strings.TrimSpace(c.Domain)
+	if domain == "" {
+		if c.IsGlobal() {
+			domain = "www.workbuddy.ai"
+		} else {
+			domain = "www.workbuddy.cn"
+		}
+	}
+	req.Header.Set("X-Domain", domain)
 }

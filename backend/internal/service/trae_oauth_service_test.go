@@ -293,10 +293,14 @@ func TestTraeTokenRefresher_Gates(t *testing.T) {
 	require.False(t, refresher.CanRefresh(noRefresh))
 	require.False(t, refresher.CanRefresh(rawChatCompletionsTestAccount()))
 
-	// expires_at 缺失 → 需要刷新；远期 → 不需要；30 分钟内 → 需要。
+	// T1（240h 续期窗口）：expires_at 缺失 → 需要刷新；2h 内到期 → 需要；
+	// 300h 后到期（超出 240h 窗口）→ 不需要。
 	require.True(t, refresher.NeedsRefresh(account, time.Hour))
-	future := &Account{Platform: PlatformTrae, Type: AccountTypeOAuth, Credentials: map[string]any{
+	near := &Account{Platform: PlatformTrae, Type: AccountTypeOAuth, Credentials: map[string]any{
 		"expires_at": time.Now().Add(2 * time.Hour).Format(time.RFC3339)}}
+	require.True(t, refresher.NeedsRefresh(near, time.Hour))
+	future := &Account{Platform: PlatformTrae, Type: AccountTypeOAuth, Credentials: map[string]any{
+		"expires_at": time.Now().Add(300 * time.Hour).Format(time.RFC3339)}}
 	require.False(t, refresher.NeedsRefresh(future, time.Hour))
 	soon := &Account{Platform: PlatformTrae, Type: AccountTypeOAuth, Credentials: map[string]any{
 		"expires_at": time.Now().Add(10 * time.Minute).Format(time.RFC3339)}}

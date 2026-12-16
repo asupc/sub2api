@@ -233,7 +233,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		if credErr != nil {
 			return nil, fmt.Errorf("parse workbuddy credentials: %w", credErr)
 		}
-		upstreamBody = prepareWorkbuddyForwardBody(workbuddyCred, account, upstreamBody)
+		upstreamBody = prepareWorkbuddyForwardBody(workbuddyCred, account, upstreamBody, workbuddySessionKey(c))
 		SetActualOpenAIUpstreamEndpoint(c, workbuddyChatEndpointPath)
 	}
 	// Record the final provider-normalized effort, so usage and pricing match
@@ -485,6 +485,9 @@ scanStream:
 			line = stripEmptyChatToolCallIdentityFromSSELine(line)
 
 			line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+			if workbuddyStream {
+				line = normalizeWorkbuddyEmptyChoicesSSELine(line)
+			}
 			writeLine(line)
 			// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
 			flushPending = true

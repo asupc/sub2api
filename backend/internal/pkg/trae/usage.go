@@ -104,12 +104,19 @@ func BuildHeaders(jwtValue string, device DeviceIdentity) map[string]string {
 // 返回 (HTTP 状态码, 响应体文本)。网络层失败返回 status = 0。
 func postAccountBase(ctx context.Context, httpClient *http.Client, variant Variant,
 	path, jwtValue string, device DeviceIdentity) (int, string) {
+	return postAccountBaseBody(ctx, httpClient, variant, path, jwtValue, device, "{}")
+}
+
+// postAccountBaseBody 同 postAccountBase，但允许指定请求体（claim 需要
+// `{"req_source":1}`，状态/额度查询仍用 `{}`）。
+func postAccountBaseBody(ctx context.Context, httpClient *http.Client, variant Variant,
+	path, jwtValue string, device DeviceIdentity, reqBody string) (int, string) {
 
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
 	url := variant.Endpoints().AccountBase + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader([]byte("{}")))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader([]byte(reqBody)))
 	if err != nil {
 		return 0, err.Error()
 	}

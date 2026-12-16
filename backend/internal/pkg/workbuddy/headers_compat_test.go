@@ -89,10 +89,13 @@ func TestDesktopChatCompatDefaultOff(t *testing.T) {
 	os.Unsetenv("WB_DESKTOP_CHAT_COMPAT")
 	req, _ := http.NewRequest(http.MethodPost, "https://example.com", nil)
 	ChatHeaders(req, Credentials{UID: "u1", AccessToken: "tok"}, ChatMeta{})
-	// 默认关闭：浏览器系头照发（旧口径不变）。
-	for _, name := range []string{"Origin", "X-CodeBuddy-Request", "X-Machine-ID"} {
-		if req.Header.Get(name) == "" {
-			t.Errorf("默认应发 %s", name)
+	// 默认关闭：走 RPC/CLI 头族（W1 起不再发浏览器 Origin / X-Machine-ID）。
+	if req.Header.Get("X-CodeBuddy-Request") != "1" || req.Header.Get("X-Requested-With") != "XMLHttpRequest" {
+		t.Error("默认应发 X-CodeBuddy-Request / X-Requested-With")
+	}
+	for _, name := range []string{"Origin", "Referer", "X-Machine-ID", "X-Session-ID"} {
+		if req.Header.Get(name) != "" {
+			t.Errorf("默认不应发 %s", name)
 		}
 	}
 	if _, has := req.Header["x-stainless-lang"]; has {

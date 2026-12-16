@@ -14,6 +14,8 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/trae"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/workbuddy"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -291,13 +293,43 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// 翻译 / tool_choice·role·image_url 归一 / prompt_cache_key 注入；global 补兜底
 	// system 与 effort 降级）。在共用出站点收敛，三条 raw CC 路径
 	//（CC / Responses / Anthropic 入站）统一覆盖。
+	wbSessionKey := ""
 	if account.Platform == PlatformWorkbuddy {
 		cred, credErr := parseWorkbuddyCredentials(account)
 		if credErr != nil {
 			return nil, fmt.Errorf("parse workbuddy credentials: %w", credErr)
 		}
-		body = prepareWorkbuddyForwardBody(cred, account, body)
+		wbSessionKey = workbuddySessionKey(c)
+		body = prepareWorkbuddyForwardBody(cred, account, body, wbSessionKey)
 		SetActualOpenAIUpstreamEndpoint(c, workbuddyChatEndpointPath)
+		// W5b：大请求体图片整形（默认关闭，仅 WB2A_SHAPE_MAX_BYTES>0 时启用）。
+		if shapeOpts := workbuddy.ShapeOptionsFromEnv(); shapeOpts.Enabled() {
+			shaped, sres := workbuddy.ShapeChatBody(body, shapeOpts)
+			if sres.Changed() {
+				logger.L().Info("workbuddy body shaped",
+					zap.Int64("account_id", account.ID),
+					zap.Int("bytes_before", sres.BytesBefore),
+					zap.Int("bytes_after", sres.BytesAfter),
+					zap.Int("images_before", sres.ImagesBefore),
+					zap.Int("images_after", sres.ImagesAfter),
+					zap.Int("deduped", sres.Deduped),
+					zap.Int("dropped", sres.Dropped),
+					zap.Int("evicted", sres.Evicted))
+			}
+			if sres.OverBudget {
+				return nil, markCCPlatformError(c, &CCPlatformError{
+					Status:        http.StatusRequestEntityTooLarge,
+					Type:          "invalid_request_error",
+					Code:          "payload_too_large",
+					RequestScoped: true,
+					Message: fmt.Sprintf("request body is %d bytes even after dropping every image; the shaping budget is %d bytes (WB2A_SHAPE_MAX_BYTES) — start a new conversation or send fewer/smaller images",
+						sres.BytesAfter, shapeOpts.MaxBytes),
+				})
+			}
+			if sres.Changed() {
+				body = shaped
+			}
+		}
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
@@ -349,7 +381,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// （Content-Type / Accept / Accept-Language / UA）均被 Header.Set 覆盖，无 codex
 	// 残留。放在账号级 header 覆写之前，运营覆写仍最后生效。
 	if account.Platform == PlatformWorkbuddy {
-		if wbErr := applyWorkbuddyChatTransport(upstreamReq, account); wbErr != nil {
+		if wbErr := applyWorkbuddyChatTransport(upstreamReq, account, wbSessionKey); wbErr != nil {
 			return nil, fmt.Errorf("apply workbuddy chat transport: %w", wbErr)
 		}
 	}
@@ -387,6 +419,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	} else {
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	}
+	if account.Platform == PlatformWorkbuddy {
+		resp, err = s.resendWorkbuddyAdvisoryBlocks(ctx, upstreamReq, proxyURL, account, body, resp, err)
+	}
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
@@ -402,7 +437,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// trae：上游响应恒为 SOLO 私有 SSE，在交回调用方前转换为下游期望的形态
 	// （流式→OpenAI SSE 管道；非流式→本地聚合的 chat.completion JSON）。
 	if account.Platform == PlatformTrae {
-		if traeErr := s.wrapTraeChatResponse(ctx, c, account, resp, stream, gjson.GetBytes(body, "model").String()); traeErr != nil {
+		if traeErr := s.wrapTraeChatResponse(ctx, c, account, resp, stream, gjson.GetBytes(body, "model").String(), trae.RequestDeclaresToolsJSON(body)); traeErr != nil {
 			_ = resp.Body.Close()
 			return nil, markCCPlatformError(c, traeErr)
 		}

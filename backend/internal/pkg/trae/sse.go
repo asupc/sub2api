@@ -246,7 +246,13 @@ func (p *SoloParser) buildEvent() SoloEvent {
 	p.event = ""
 	data := p.data.String()
 	p.data.Reset()
-	return ParseSoloEvent(event, data)
+	parsed := ParseSoloEvent(event, data)
+	// 裸 data: [DONE]（允许前后空白）是上游正常收尾信号，归一到 bare_done，
+	// 避免落入正文臂被当成普通文本。
+	if strings.TrimSpace(data) == "[DONE]" {
+		parsed.Event = "bare_done"
+	}
+	return parsed
 }
 
 // ParseSoloEvent 把 (event, data) 解析为 SoloEvent。data 非法 JSON / 非对象时
@@ -262,17 +268,21 @@ func ParseSoloEvent(event, data string) SoloEvent {
 	}
 
 	switch parsed.Event {
-	case "output", "thought":
-		// llm_utils_chat 用 output；create_agent_task 用 thought。两者都接，
-		// 这样上游换端点时不必改代码。
-		if text, ok := raw["response"].(string); ok {
-			parsed.Response = text
-		} else if text, ok := raw["thought"].(string); ok {
-			parsed.Response = text
+	case "output", "thought", "content", "message", "delta", "":
+		// llm_utils_chat 用 output；create_agent_task 用 thought；部分上游不给事件名。
+		content, reasoning := soloContentFields(raw)
+		if content == "" {
+			content, _ = raw["thought"].(string)
 		}
 		if text, ok := raw["reasoning_content"].(string); ok {
-			parsed.Reasoning = text
+			reasoning += text
 		}
+		// 正文里的整段 {"reasoning_content": …}（issue #154 B05）。
+		if body, think, ok := splitInlineReasoning(content); ok {
+			content, reasoning = body, reasoning+think
+		}
+		parsed.Response = content
+		parsed.Reasoning = reasoning
 		if calls, ok := raw["tool_calls"]; ok && calls != nil {
 			parsed.ToolCalls, _ = json.Marshal(calls)
 		}
@@ -283,7 +293,7 @@ func ParseSoloEvent(event, data string) SoloEvent {
 		parsed.CachePoolAssigned = cachePoolAssigned(raw)
 	case "done":
 		if reason, ok := raw["finish_reason"].(string); ok && reason != "" {
-			parsed.FinishReason = reason
+			parsed.FinishReason = normalizeFinishReason(reason)
 		} else {
 			parsed.FinishReason = "stop"
 		}
@@ -300,6 +310,163 @@ func ParseSoloEvent(event, data string) SoloEvent {
 		}
 	}
 	return parsed
+}
+
+// soloContentFields 把一个事件的正文 / 思考字段读出来（源 sse.rs content_fields）：
+// 兼容 response / content / message / delta（字符串或含 content/reasoning_content 的对象）。
+func soloContentFields(object map[string]any) (string, string) {
+	var content, reasoning string
+	readStr := func(value any) string {
+		text, _ := value.(string)
+		return text
+	}
+	for _, key := range []string{"response", "content", "message", "delta"} {
+		value, exists := object[key]
+		if !exists {
+			continue
+		}
+		switch v := value.(type) {
+		case string:
+			if content == "" {
+				content = v
+			}
+		case map[string]any:
+			if content == "" {
+				content = readStr(v["content"])
+			}
+			if reasoning == "" {
+				reasoning = readStr(v["reasoning_content"])
+			}
+		}
+	}
+	return content, reasoning
+}
+
+// splitInlineReasoning 识别正文里整段可解析的 {"reasoning_content": …} 对象。
+func splitInlineReasoning(text string) (string, string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "{") {
+		return "", "", false
+	}
+	var value map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &value); err != nil {
+		return "", "", false
+	}
+	reasoning, ok := value["reasoning_content"].(string)
+	if !ok {
+		return "", "", false
+	}
+	content, _ := value["content"].(string)
+	return content, reasoning, true
+}
+
+// normalizeFinishReason 上游 finish_reason → OpenAI 值（max_tokens 等归一为 length）。
+func normalizeFinishReason(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "max_tokens", "max_output_tokens", "length":
+		return "length"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+// mergeFinishReason 结束原因合并：length 不能被随后的 stop 覆盖。
+func mergeFinishReason(current, incoming string) string {
+	if current == "length" && (incoming == "" || incoming == "stop") {
+		return "length"
+	}
+	if incoming == "" {
+		return current
+	}
+	return incoming
+}
+
+// reasoningGate 思考去重闸门（源 sse.rs ReasoningGate，issue #154 B05 / P2-4）：
+//   - 累计重发：只发新增后缀（用 emittedLen + 8KB tail 校验重叠段）；
+//   - 增量帧完全重复：只跳过与紧邻上一帧逐字节相同的帧。
+type reasoningGate struct {
+	emittedLen int
+	tail       string
+	lastFrame  string
+}
+
+const reasoningGateWindow = 8 * 1024
+
+// take 返回本帧应当下发的新增思考；空串表示纯重复。
+func (g *reasoningGate) take(incoming string) string {
+	if incoming == "" {
+		return ""
+	}
+	if g.isCumulative(incoming) {
+		suffix := incoming[g.emittedLen:]
+		g.rememberCumulative(incoming)
+		return suffix
+	}
+	if incoming == g.lastFrame {
+		return ""
+	}
+	g.rememberIncremental(incoming)
+	return incoming
+}
+
+func (g *reasoningGate) isCumulative(incoming string) bool {
+	if len(incoming) < g.emittedLen {
+		return false
+	}
+	if g.emittedLen > len(incoming) || !isUTF8CharBoundary(incoming, g.emittedLen) {
+		return false
+	}
+	if g.tail == "" {
+		return g.emittedLen == 0
+	}
+	overlap := len(g.tail)
+	if overlap > g.emittedLen {
+		overlap = g.emittedLen
+	}
+	start := g.emittedLen - overlap
+	return incoming[start:g.emittedLen] == g.tail
+}
+
+func (g *reasoningGate) rememberCumulative(incoming string) {
+	g.emittedLen = len(incoming)
+	windowed := windowTail(incoming, reasoningGateWindow)
+	g.tail = windowed
+	g.lastFrame = windowed
+}
+
+func (g *reasoningGate) rememberIncremental(incoming string) {
+	g.emittedLen += len(incoming)
+	g.tail += incoming
+	if len(g.tail) > reasoningGateWindow {
+		cut := len(g.tail) - reasoningGateWindow
+		for cut < len(g.tail) && !isUTF8CharBoundary(g.tail, cut) {
+			cut++
+		}
+		g.tail = g.tail[cut:]
+	}
+	g.lastFrame = windowTail(incoming, reasoningGateWindow)
+}
+
+func isUTF8CharBoundary(text string, index int) bool {
+	if index < 0 || index > len(text) {
+		return false
+	}
+	if index == 0 || index == len(text) {
+		return true
+	}
+	return text[index]&0xC0 != 0x80
+}
+
+// windowTail 取字符串末尾最多 window 字节，切点回退到 UTF-8 字符边界。
+func windowTail(text string, window int) string {
+	if len(text) <= window {
+		return text
+	}
+	cut := len(text) - window
+	for cut < len(text) && !isUTF8CharBoundary(text, cut) {
+		cut++
+	}
+	return text[cut:]
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +598,33 @@ func (a *toolCallAccumulator) hasCalls() bool {
 		}
 	}
 	return false
+}
+
+// hasIncomplete 是否存在残缺调用（缺函数名或 arguments 不是合法 JSON）。
+func (a *toolCallAccumulator) hasIncomplete() bool {
+	for _, slot := range a.slots {
+		if strings.TrimSpace(slot.name) == "" {
+			return true
+		}
+		args := strings.TrimSpace(slot.arguments)
+		if args != "" && !json.Valid([]byte(args)) {
+			return true
+		}
+	}
+	return false
+}
+
+// lastCallComplete 最新调用是否已完整（名字非空 + 参数是合法 JSON 或为空）。
+func (a *toolCallAccumulator) lastCallComplete() bool {
+	if len(a.slots) == 0 {
+		return true
+	}
+	slot := a.slots[len(a.slots)-1]
+	if strings.TrimSpace(slot.name) == "" {
+		return false
+	}
+	args := strings.TrimSpace(slot.arguments)
+	return args == "" || json.Valid([]byte(args))
 }
 
 // streamingDeltas 把一帧上游 tool_calls 转成 OpenAI delta.tool_calls 分片。
@@ -665,59 +859,148 @@ type StreamOutcome struct {
 	Usage TokenUsage
 	// SawDone 是否见过结束标记。
 	SawDone bool
+	// ErrorFrameSent 错误帧是否已经发出（断流/截断在收尾补错误帧）。
+	ErrorFrameSent bool
+}
+
+// RequestDeclaresTools 请求体是否声明了可用工具（tools / functions 非空且
+// tool_choice 不是 none）。供流式/非流式入口计算正文文本标签扫描门控。
+func RequestDeclaresTools(body map[string]any) bool {
+	hasTools := false
+	if tools, ok := body["tools"].([]any); ok && len(tools) > 0 {
+		hasTools = true
+	}
+	if functions, ok := body["functions"].([]any); ok && len(functions) > 0 {
+		hasTools = true
+	}
+	if !hasTools {
+		return false
+	}
+	choice, exists := body["tool_choice"]
+	if !exists {
+		return true
+	}
+	if text, ok := choice.(string); ok {
+		return !strings.EqualFold(text, "none")
+	}
+	if obj, ok := choice.(map[string]any); ok {
+		if kind, ok := obj["type"].(string); ok {
+			return !strings.EqualFold(kind, "none")
+		}
+	}
+	return true
+}
+
+// RequestDeclaresToolsJSON 同 RequestDeclaresTools，入参为 JSON 字节。
+func RequestDeclaresToolsJSON(body []byte) bool {
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return false
+	}
+	return RequestDeclaresTools(parsed)
+}
+
+// streamState 流式转换的跨帧状态（工具累加、思考去重、文本标签扫描、待发工具增量）。
+type streamState struct {
+	pendingUsage *TokenUsage
+	tools        *toolCallAccumulator
+	toolPending  []any
+	reasoning    reasoningGate
+	textTools    TextToolScanner
+	textToolScan bool
 }
 
 // StreamConvert 把上游响应体流式转换为 OpenAI SSE，逐行送入 onChunk。
 //
 // 通常以 data: [DONE] 收尾；4027 交由调用方按入站协议结束，写出失败时也不补发。
-// token_usage 事件先记录、挂到之后的 chunk 上
-// （usage 通常在正文之后才到，done chunk 一定带得上）。
 func StreamConvert(reader io.Reader, chatID, model string, onChunk func(line string) error) StreamOutcome {
+	return StreamConvertWithOptions(reader, chatID, model, false, onChunk)
+}
+
+// StreamConvertWithOptions 同 StreamConvert，declaresTools 控制正文文本标签扫描
+// （仅当请求声明了 tools 且模型/环境开关允许时扫描）。
+func StreamConvertWithOptions(reader io.Reader, chatID, model string, declaresTools bool, onChunk func(line string) error) StreamOutcome {
 	parser := &SoloParser{}
 	outcome := StreamOutcome{}
-	var pendingUsage *TokenUsage
 	// db4754a：metadata 的 cache pool 三态（后到覆盖先到）。
 	var cachePool *bool
-	// issue #172：工具调用必须跨帧累加，按帧各自输出会被拆成残缺条目。
-	tools := newToolCallAccumulator()
+	state := &streamState{
+		tools:        newToolCallAccumulator(),
+		textToolScan: TextToolScanWith(declaresTools, model),
+	}
 
 	emit := func(event SoloEvent) bool {
 		if event.CachePoolAssigned != nil {
 			cachePool = event.CachePoolAssigned
 		}
 		switch event.Event {
-		case "output", "thought":
+		case "output", "thought", "content", "message", "delta", "":
 			delta := map[string]any{}
-			if event.Response != "" {
-				delta["content"] = event.Response
+			scanTextTools := state.textToolScan && event.Event != "thought" && event.Response != ""
+			content := ""
+			if scanTextTools {
+				scanned := state.textTools.Feed(event.Response)
+				content += scanned.Text
+				if len(scanned.Calls) > 0 {
+					blob, _ := json.Marshal(scanned.Calls)
+					state.toolPending = append(state.toolPending, state.tools.streamingDeltas(blob)...)
+				}
+			} else if event.Response != "" {
+				content += event.Response
 			}
-			if event.Reasoning != "" {
-				delta["reasoning_content"] = event.Reasoning
+			if content != "" {
+				delta["content"] = content
+			}
+			if reasoning := state.reasoning.take(event.Reasoning); reasoning != "" {
+				delta["reasoning_content"] = reasoning
 			}
 			if len(event.ToolCalls) > 0 {
-				if converted := tools.streamingDeltas(event.ToolCalls); len(converted) > 0 {
-					delta["tool_calls"] = converted
-				}
+				state.toolPending = append(state.toolPending, state.tools.streamingDeltas(event.ToolCalls)...)
+			}
+			// 调用完整才放行（截断的压到收尾统一丢弃）。
+			if state.tools.lastCallComplete() && len(state.toolPending) > 0 {
+				delta["tool_calls"] = state.toolPending
+				state.toolPending = nil
 			}
 			if len(delta) == 0 {
 				return true
 			}
-			return onChunk(ChunkLine(chatID, model, delta, "", pendingUsage)) == nil
+			return onChunk(ChunkLine(chatID, model, delta, "", state.pendingUsage)) == nil
 		case "token_usage":
 			if event.Usage != nil {
-				merged := mergeTokenUsage(pendingUsage, *event.Usage, cachePool)
-				pendingUsage = &merged
+				merged := mergeTokenUsage(state.pendingUsage, *event.Usage, cachePool)
+				state.pendingUsage = &merged
 				outcome.Usage = merged
 			}
 			return true
-		case "done", "turn_completion":
+		case "done", "turn_completion", "bare_done":
+			// done 已收尾后，后续 turn_completion / bare_done 只是收尾确认，不重复发帧。
+			if outcome.SawDone {
+				return true
+			}
 			finish := event.FinishReason
 			if finish == "" {
 				finish = "stop"
 			}
-			// issue #172：上游固定报 stop，有工具调用时必须改口成 tool_calls。
-			finish = promoteToolFinish(finish, tools.hasCalls())
-			if onChunk(ChunkLine(chatID, model, map[string]any{}, finish, pendingUsage)) != nil {
+			dropTruncated := finish == "length" && state.tools.hasIncomplete()
+			if dropTruncated {
+				state.toolPending = nil
+			}
+			// 文本标签扫描器可能还扣着半截标签：收尾时原样当正文发出去。
+			tail := state.textTools.Finish()
+			if tail.Text != "" {
+				if onChunk(ChunkLine(chatID, model, map[string]any{"content": tail.Text}, "", state.pendingUsage)) != nil {
+					return false
+				}
+			}
+			if len(state.toolPending) > 0 {
+				if onChunk(ChunkLine(chatID, model, map[string]any{"tool_calls": state.toolPending}, "", state.pendingUsage)) != nil {
+					return false
+				}
+				state.toolPending = nil
+			}
+			finish = promoteToolFinish(finish, state.tools.hasCalls() && !dropTruncated)
+			if onChunk(ChunkLine(chatID, model, map[string]any{}, finish, state.pendingUsage)) != nil {
 				return false
 			}
 			outcome.SawDone = true
@@ -735,6 +1018,7 @@ func StreamConvert(reader io.Reader, chatID, model string, onChunk func(line str
 			if onChunk(ErrorLine(code, event.ErrorMessage)) != nil {
 				return false
 			}
+			outcome.ErrorFrameSent = true
 			outcome.SawDone = true
 			return onChunk(DoneLine()) == nil
 		}
@@ -754,8 +1038,8 @@ func StreamConvert(reader io.Reader, chatID, model string, onChunk func(line str
 		}
 		if err != nil {
 			if err != io.EOF && outcome.Error == nil {
-				// 上游中途断流：不是账号问题，但调用方仍需补发收尾（见下方 SawDone 逻辑）。
-				outcome.Error = &UpstreamError{Message: fmt.Sprintf("上游连接中断：%v", err), Cause: err}
+				// 上游中途断流：不是「模型说完了」，记 502 并在收尾补错误帧。
+				outcome.Error = &UpstreamError{Code: 502, Message: fmt.Sprintf("上游连接中断：%v", err), Cause: err}
 			}
 			break
 		}
@@ -767,6 +1051,19 @@ func StreamConvert(reader io.Reader, chatID, model string, onChunk func(line str
 		}
 	}
 
+	// EOF 却没见过结束标记（done / turn_completion / bare_done）→ 流被截断，记 502。
+	if !outcome.SawDone && outcome.Error == nil {
+		outcome.Error = &UpstreamError{Code: 502, Message: "上游事件流在结束标记前中断（截断）"}
+	}
+	if !outcome.ErrorFrameSent && outcome.Error != nil {
+		if outcome.Error.IsToolSchemaRejection() {
+			return outcome
+		}
+		if onChunk(ErrorLine(outcome.Error.Code, outcome.Error.Message)) != nil {
+			return outcome
+		}
+		outcome.ErrorFrameSent = true
+	}
 	if !outcome.SawDone {
 		_ = onChunk(DoneLine())
 		outcome.SawDone = true
@@ -778,6 +1075,11 @@ func StreamConvert(reader io.Reader, chatID, model string, onChunk func(line str
 // 上游只支持流式，stream:false 的客户端请求由本函数在本地聚合。
 // 上游报错时第一个返回值为 nil。
 func Aggregate(reader io.Reader, chatID, model string) (map[string]any, *UpstreamError, TokenUsage) {
+	return AggregateWithOptions(reader, chatID, model, false)
+}
+
+// AggregateWithOptions 同 Aggregate，declaresTools 控制正文文本标签扫描。
+func AggregateWithOptions(reader io.Reader, chatID, model string, declaresTools bool) (map[string]any, *UpstreamError, TokenUsage) {
 	parser := &SoloParser{}
 	var content, reasoning strings.Builder
 	finishReason := "stop"
@@ -792,7 +1094,7 @@ func Aggregate(reader io.Reader, chatID, model string) (map[string]any, *Upstrea
 			cachePool = event.CachePoolAssigned
 		}
 		switch event.Event {
-		case "output", "thought":
+		case "output", "thought", "content", "message", "delta", "":
 			content.WriteString(event.Response)
 			reasoning.WriteString(event.Reasoning)
 			if len(event.ToolCalls) > 0 {
@@ -804,7 +1106,7 @@ func Aggregate(reader io.Reader, chatID, model string) (map[string]any, *Upstrea
 			}
 		case "done", "turn_completion":
 			if event.FinishReason != "" {
-				finishReason = event.FinishReason
+				finishReason = mergeFinishReason(finishReason, event.FinishReason)
 			}
 		case "error":
 			code := int64(0)
@@ -844,12 +1146,33 @@ func Aggregate(reader io.Reader, chatID, model string) (map[string]any, *Upstrea
 		return nil, upstreamErr, usage
 	}
 
+	// 正文里的文本工具标签 → 结构化调用（仅请求声明了 tools 且模型/环境开关允许）。
+	contentText := content.String()
+	if TextToolScanWith(declaresTools, model) {
+		var scanner TextToolScanner
+		scanned := scanner.Feed(contentText)
+		tail := scanner.Finish()
+		if len(scanned.Calls) > 0 {
+			blob, _ := json.Marshal(scanned.Calls)
+			tools.absorbAll(blob)
+		}
+		contentText = scanned.Text + tail.Text
+	}
+
+	// length 截断 ⇒ 丢弃残缺调用；其它残缺调用升级为 502。
+	lengthTruncated := finishReason == "length" && tools.hasIncomplete()
+	if lengthTruncated {
+		tools = newToolCallAccumulator()
+	} else if tools.hasIncomplete() {
+		return nil, &UpstreamError{Code: 502, Message: "上游工具调用被截断（arguments 不完整）"}, usage
+	}
+
 	toolCalls := tools.merged()
 	finishReason = promoteToolFinish(finishReason, len(toolCalls) > 0)
 
 	message := map[string]any{
 		"role":    "assistant",
-		"content": content.String(),
+		"content": contentText,
 	}
 	if reasoning.Len() > 0 {
 		message["reasoning_content"] = reasoning.String()

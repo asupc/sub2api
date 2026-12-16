@@ -16,12 +16,12 @@ func globalCred() Credentials {
 	return Credentials{AccessToken: "at", UID: "uid-1", Realm: "global"}
 }
 
-// TestDefaultWorkBuddyUA UA 三段式两态（CN / global 平台段切换）。
+// TestDefaultWorkBuddyUA UA 三段式两态（CN / global 平台段切换，W1 版本对齐 5.12.x）。
 func TestDefaultWorkBuddyUA(t *testing.T) {
-	if got, want := defaultWorkBuddyUA(cnCred()), "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0"; got != want {
+	if got, want := defaultWorkBuddyUA(cnCred()), "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"; got != want {
 		t.Errorf("CN UA=%q want %q", got, want)
 	}
-	if got, want := defaultWorkBuddyUA(globalCred()), "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0"; got != want {
+	if got, want := defaultWorkBuddyUA(globalCred()), "WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0"; got != want {
 		t.Errorf("global UA=%q want %q", got, want)
 	}
 	// 凭据版本覆盖。
@@ -37,33 +37,28 @@ func TestDefaultWorkBuddyUA(t *testing.T) {
 	}
 }
 
-// TestBillingUA billing 域单段 UA。
+// TestBillingUA billing 域 UA：默认 axios；CN 签到族路径切 WorkBuddy/<ver>。
 func TestBillingUA(t *testing.T) {
-	if got, want := billingUA(cnCred()), "WorkBuddy/5.11.3"; got != want {
+	if got, want := billingUA(cnCred()), "axios/1.16.1"; got != want {
 		t.Errorf("billingUA=%q want %q", got, want)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/billing/meter/daily-checkin", nil)
+	if got, want := billingUserAgentByPath(req, cnCred()), "WorkBuddy/5.12.3"; got != want {
+		t.Errorf("CN checkin UA=%q want %q", got, want)
+	}
+	req2 := httptest.NewRequest(http.MethodPost, "/billing/meter/daily-checkin", nil)
+	if got, want := billingUserAgentByPath(req2, globalCred()), "axios/1.16.1"; got != want {
+		t.Errorf("global checkin UA=%q want %q", got, want)
 	}
 }
 
-// TestDeriveAccountStableID 黄金值断言（sha256("wb2a:"+purpose+":"+uid) 截 36 hex）。
-func TestDeriveAccountStableID(t *testing.T) {
-	const uid = "0123456789abcdef"
-	cases := []struct{ purpose, want string }{
-		{"machine", "afc35c912cde5031c3454e08a547ba6dde76"},
-		{"session", "99d13d2f77bd8a418c817ccbdc0d6b205ac4"},
+// TestRPCUA RPC 层 UA：global 首段 workbuddy-ai；CN WorkBuddy。
+func TestRPCUA(t *testing.T) {
+	if got, want := rpcUA(cnCred()), "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"; got != want {
+		t.Errorf("CN rpcUA=%q want %q", got, want)
 	}
-	for _, c := range cases {
-		if got := deriveAccountStableID(uid, c.purpose); got != c.want {
-			t.Errorf("deriveAccountStableID(%q,%q)=%q want %q", uid, c.purpose, got, c.want)
-		}
-	}
-	// 幂等 + 账号互异 + 长度恒 36。
-	if deriveAccountStableID("second-uid", "machine") != "0b60e5442f4606e4f321db96f9c7bc854405" {
-		t.Error("second uid 黄金值不匹配")
-	}
-	for _, uid := range []string{"a", "b", ""} {
-		if got := deriveAccountStableID(uid, "machine"); len(got) != 36 {
-			t.Errorf("len(%q)=%d want 36", got, len(got))
-		}
+	if got, want := rpcUA(globalCred()), "workbuddy-ai/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0"; got != want {
+		t.Errorf("global rpcUA=%q want %q", got, want)
 	}
 }
 
@@ -111,8 +106,7 @@ func TestInjectConversationHeaders(t *testing.T) {
 	if got := req2.Header.Get("X-Conversation-Request-ID"); got != "not-hex-id!!" {
 		t.Errorf("非空 convReqID 应原样作聚合主键，got %q", got)
 	}
-	// 零值 meta：本级补发 32 hex 聚合主键与会话 ID，保证三元组恒发
-	//（缺 X-Conversation-ID 会被国际端点 400/11-128 conversation id missing）。
+	// 零值 meta：本级补发 32 hex 聚合主键与会话 ID。
 	req3 := httptest.NewRequest(http.MethodPost, "/", nil)
 	injectConversationHeaders(req3, ChatMeta{}, false)
 	if got := req3.Header.Get("X-Conversation-Request-ID"); got == "" || !validTraceID(got) {
@@ -121,9 +115,15 @@ func TestInjectConversationHeaders(t *testing.T) {
 	if got := req3.Header.Get("X-Conversation-ID"); got == "" || !validTraceID(got) {
 		t.Errorf("空 ConversationID 应补发 32 hex 会话 ID（恒发），got %q", got)
 	}
+	// W9：CacheKeyID 作为 ConversationID 缺省时的稳定来源。
+	req4 := httptest.NewRequest(http.MethodPost, "/", nil)
+	injectConversationHeaders(req4, ChatMeta{CacheKeyID: "session-key-1"}, false)
+	if got := req4.Header.Get("X-Conversation-ID"); got != "session-key-1" {
+		t.Errorf("CacheKeyID 应作为 X-Conversation-ID 回落来源，got %q", got)
+	}
 }
 
-// TestChatHeaders chat 专属头（X-No-* 约定 / global 覆写 / 归因头 / 红线）。
+// TestChatHeaders chat 专属头族（W1：去浏览器头 / X-Client-* 双 realm / 无机器与会话 ID）。
 func TestChatHeaders(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
 	ChatHeaders(req, cnCred(), ChatMeta{})
@@ -132,60 +132,85 @@ func TestChatHeaders(t *testing.T) {
 		"X-User-Id":           "uid-1",
 		"X-Enterprise-Id":     "ent-1",
 		"X-Domain":            "copilot.tencent.com",
-		"Accept":              "application/json, text/event-stream",
-		"Origin":              originRefererCN,
-		"Referer":             originRefererCN + "/",
+		"Accept":              "application/json",
+		"User-Agent":          "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+		"X-Requested-With":    "XMLHttpRequest",
 		"X-CodeBuddy-Request": "1",
 		"X-Agent-Purpose":     "conversation",
 		"X-IDE-Name":          "WorkBuddy",
-		"X-IDE-Version":       "5.11.3",
-		"X-Machine-ID":        deriveAccountStableID("uid-1", "machine"),
-		"X-Session-ID":        deriveAccountStableID("uid-1", "session"),
-		"Accept-Language":     "zh-CN",
+		"X-IDE-Type":          "WorkBuddy",
+		"X-IDE-Version":       "5.12.3",
+		"X-Client-Version":    "5.12.3",
+		"X-Client-Platform":   "windows",
+		"X-Client-Product":    "WorkBuddy",
 	} {
 		if got := req.Header.Get(k); got != v {
 			t.Errorf("CN chat header %s=%q want %q", k, got, v)
 		}
 	}
-	if _, ok := req.Header["X-Refresh-Token"]; ok {
-		t.Error("红线：chat 请求不得携带 X-Refresh-Token")
+	for _, k := range []string{"Origin", "Referer", "Accept-Language", "X-Machine-ID", "X-Session-ID", "Accept-Encoding", "X-Refresh-Token"} {
+		if got := req.Header.Get(k); got != "" {
+			t.Errorf("CN chat 不应携带 %s，got %q", k, got)
+		}
 	}
 
 	// 缺省字段的 X-No-* 约定。
 	req2 := httptest.NewRequest(http.MethodPost, "/", nil)
 	ChatHeaders(req2, Credentials{AccessToken: "at"}, ChatMeta{})
-	if req2.Header.Get("X-No-User-Id") != "1" || req2.Header.Get("X-No-Enterprise-Id") != "1" ||
-		req2.Header.Get("X-No-Department-Info") != "1" {
-		t.Error("缺省 uid/企业/域应发 X-No-* 头")
+	if req2.Header.Get("X-No-User-Id") != "true" {
+		t.Error("缺省 uid 应发 X-No-User-Id")
+	}
+	reqNoAuth := httptest.NewRequest(http.MethodPost, "/", nil)
+	ChatHeaders(reqNoAuth, Credentials{}, ChatMeta{})
+	if reqNoAuth.Header.Get("X-No-Authorization") != "true" {
+		t.Error("缺省 token 应发 X-No-Authorization")
+	}
+	if req2.Header.Get("X-Enterprise-Id") != "" {
+		t.Error("空 EnterpriseID 不应发 X-Enterprise-Id")
+	}
+	if got := req2.Header.Get("X-Domain"); got != "www.workbuddy.cn" {
+		t.Errorf("CN 默认 X-Domain=%q want www.workbuddy.cn", got)
 	}
 
-	// global 账号：企业/域头统一覆写为国际形态。
+	// global 账号：域头国际形态 + 国际 X-Client-Product + 国际 UA。
 	req3 := httptest.NewRequest(http.MethodPost, "/", nil)
 	ChatHeaders(req3, Credentials{AccessToken: "at", UID: "u", EnterpriseID: "ent", Domain: "x", Realm: "global"}, ChatMeta{})
-	if req3.Header.Get("X-No-Enterprise-Id") != "1" || req3.Header.Get("X-Domain") != "www.workbuddy.ai" {
-		t.Error("global chat 应覆写 X-No-Enterprise-Id=1 + X-Domain=www.workbuddy.ai")
+	if req3.Header.Get("X-Enterprise-Id") != "" || req3.Header.Get("X-Domain") != "www.workbuddy.ai" {
+		t.Error("global chat 不应带 X-Enterprise-Id 且 X-Domain=www.workbuddy.ai")
 	}
-	if req3.Header.Get("Origin") != originRefererGlobal || req3.Header.Get("Accept-Language") != "en-US" {
-		t.Error("global Origin/Accept-Language 应切国际域")
+	if req3.Header.Get("X-Client-Product") != "workbuddy-ai" || req3.Header.Get("X-Client-Version") != "5.12.4" {
+		t.Errorf("global X-Client-* = %q/%q", req3.Header.Get("X-Client-Product"), req3.Header.Get("X-Client-Version"))
+	}
+	if got := req3.Header.Get("User-Agent"); got != "WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0" {
+		t.Errorf("global chat UA=%q", got)
+	}
+	if req3.Header.Get("Origin") != "" || req3.Header.Get("Accept-Language") != "" {
+		t.Error("chat 不应发 Origin/Accept-Language")
 	}
 }
 
 // TestBillingAndRefreshHeaders billing / refresh 域头族。
 func TestBillingAndRefreshHeaders(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req := httptest.NewRequest(http.MethodPost, "/billing/meter/daily-checkin", nil)
 	BillingHeaders(req, cnCred())
 	for k, v := range map[string]string{
-		"Authorization":       "Bearer at",
-		"X-User-Id":           "uid-1",
-		"X-Enterprise-Id":     "ent-1",
-		"X-Tenant-Id":         "ent-1",
-		"X-Domain":            "copilot.tencent.com",
-		"User-Agent":          "WorkBuddy/5.11.3",
-		"X-CodeBuddy-Request": "1",
+		"Authorization":     "Bearer at",
+		"X-User-Id":         "uid-1",
+		"X-Enterprise-Id":   "ent-1",
+		"X-Tenant-Id":       "ent-1",
+		"X-Domain":          "copilot.tencent.com",
+		"User-Agent":        "WorkBuddy/5.12.3",
+		"X-Client-Version":  "5.12.3",
+		"X-Client-Platform": "windows",
+		"X-Client-Product":  "WorkBuddy",
+		"Accept-Encoding":   "gzip, compress, deflate, br",
 	} {
 		if got := req.Header.Get(k); got != v {
 			t.Errorf("billing header %s=%q want %q", k, got, v)
 		}
+	}
+	if req.Header.Get("X-Request-ID") == "" || !validTraceID(req.Header.Get("X-Request-ID")) {
+		t.Error("billing 应带 32 hex X-Request-ID")
 	}
 
 	req2 := httptest.NewRequest(http.MethodPost, "/", nil)
@@ -198,7 +223,10 @@ func TestBillingAndRefreshHeaders(t *testing.T) {
 	if req2.Header.Get("X-Auth-Refresh-Source") != "plugin" {
 		t.Error("X-Auth-Refresh-Source 应为 plugin")
 	}
-	if req2.Header.Get("User-Agent") != "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0" {
-		t.Errorf("refresh 应走三段式 UA，got %q", req2.Header.Get("User-Agent"))
+	if req2.Header.Get("User-Agent") != "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0" {
+		t.Errorf("refresh 应走 RPC UA，got %q", req2.Header.Get("User-Agent"))
+	}
+	if req2.Header.Get("Accept") != "application/json, text/plain, */*" {
+		t.Errorf("refresh Accept=%q", req2.Header.Get("Accept"))
 	}
 }

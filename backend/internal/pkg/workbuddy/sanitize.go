@@ -388,6 +388,33 @@ func sanitizeToolCalls(v any) bool {
 	return changed
 }
 
+// sanitizeTools 净化 tools[].function.description（issue #337）：工具描述由客户端
+// 作者撰写，不是用户发言，身份句/品牌词恒洗（identity=true，不受角色收窄影响）。
+func sanitizeTools(v any) bool {
+	tools, ok := v.([]any)
+	if !ok {
+		return false
+	}
+	changed := false
+	for _, item := range tools {
+		tm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		fn, ok := tm["function"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if d, ok := fn["description"].(string); ok {
+			if cleaned := sanitizeText(d, true); cleaned != d {
+				fn["description"] = cleaned
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
 // sanitizeMessages 净化 messages 中的 content / reasoning 族 / tool_calls；
 // 任一命中返回 true。身份句族只作用 system/developer/assistant（hub #537/#574：
 // assistant 历史里的身份句是已确认指纹；user/tool 内的同句属用户数据不改写）。

@@ -744,10 +744,43 @@ func (u *ResponsesUsage) UnmarshalJSON(data []byte) error {
 
 // ResponsesInputTokensDetails breaks down input token usage.
 type ResponsesInputTokensDetails struct {
-	CachedTokens        int `json:"cached_tokens,omitempty"`
-	AudioTokens         int `json:"audio_tokens,omitempty"`
-	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
-	CacheWriteTokens    int `json:"cache_write_tokens,omitempty"`
+	CachedTokens int `json:"cached_tokens,omitempty"`
+	// CachedTokensPresent 强制序列化 cached_tokens（即使为 0），用于严格客户端
+	// 要求整数 0 兜底的平台（Trae Responses fallback）。
+	CachedTokensPresent bool `json:"-"`
+	AudioTokens         int  `json:"audio_tokens,omitempty"`
+	CacheCreationTokens int  `json:"cache_creation_tokens,omitempty"`
+	CacheWriteTokens    int  `json:"cache_write_tokens,omitempty"`
+}
+
+func (details *ResponsesInputTokensDetails) UnmarshalJSON(data []byte) error {
+	type detailsAlias ResponsesInputTokensDetails
+	var decoded struct {
+		detailsAlias
+		CachedTokens *int `json:"cached_tokens"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*details = ResponsesInputTokensDetails(decoded.detailsAlias)
+	details.CachedTokensPresent = false
+	if decoded.CachedTokens != nil {
+		details.CachedTokens = *decoded.CachedTokens
+		details.CachedTokensPresent = true
+	}
+	return nil
+}
+
+func (details ResponsesInputTokensDetails) MarshalJSON() ([]byte, error) {
+	type detailsAlias ResponsesInputTokensDetails
+	var cachedTokens *int
+	if details.CachedTokensPresent || details.CachedTokens != 0 {
+		cachedTokens = &details.CachedTokens
+	}
+	return json.Marshal(struct {
+		detailsAlias
+		CachedTokens *int `json:"cached_tokens,omitempty"`
+	}{detailsAlias: detailsAlias(details), CachedTokens: cachedTokens})
 }
 
 // ResponsesOutputTokensDetails breaks down output token usage.

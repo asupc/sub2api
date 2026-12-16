@@ -23,11 +23,12 @@ func TestClientIdentityHeadersRealmIsolation(t *testing.T) {
 		t.Fatalf("cn X-Client-* missing: %+v", req.Header)
 	}
 
+	// W1（2026-12-16）：出站指纹头族对齐后 global 也发 X-Client-*，product 用国际 slug。
 	gl := Credentials{UID: "u1", Realm: "global"}
 	req2 := &http.Request{Header: http.Header{}}
 	CommonHeaders(req2, gl)
-	if req2.Header.Get("X-Client-Version") != "" || req2.Header.Get("X-Client-Product") != "" {
-		t.Fatalf("global must not send X-Client-*: %+v", req2.Header)
+	if req2.Header.Get("X-Client-Version") != defaultClientVersionGlobal || req2.Header.Get("X-Client-Product") != "workbuddy-ai" {
+		t.Fatalf("global X-Client-* mismatch: %+v", req2.Header)
 	}
 
 	req3 := &http.Request{Header: http.Header{}}
@@ -37,8 +38,8 @@ func TestClientIdentityHeadersRealmIsolation(t *testing.T) {
 	}
 	req4 := &http.Request{Header: http.Header{}}
 	BillingHeaders(req4, gl)
-	if req4.Header.Get("X-Client-Version") != "" {
-		t.Fatal("billing must not carry X-Client-* for global")
+	if req4.Header.Get("X-Client-Version") != defaultClientVersionGlobal || req4.Header.Get("X-Client-Product") != "workbuddy-ai" {
+		t.Fatalf("billing global X-Client-* mismatch: %+v", req4.Header)
 	}
 }
 

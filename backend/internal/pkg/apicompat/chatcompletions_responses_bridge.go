@@ -1623,6 +1623,18 @@ func chatMessageContentText(raw json.RawMessage) string {
 	return ""
 }
 
+// EnsureResponsesCachedTokens 强制 input_tokens_details.cached_tokens 序列化为
+// 整数（未知/未观测兜底 0）。内部账本三态语义不变，仅影响对外 Responses usage。
+func EnsureResponsesCachedTokens(usage *ResponsesUsage) {
+	if usage == nil {
+		return
+	}
+	if usage.InputTokensDetails == nil {
+		usage.InputTokensDetails = &ResponsesInputTokensDetails{}
+	}
+	usage.InputTokensDetails.CachedTokensPresent = true
+}
+
 // ChatUsageToResponsesUsage converts Chat Completions token usage to Responses
 // usage shape.
 func ChatUsageToResponsesUsage(usage *ChatUsage) *ResponsesUsage {
@@ -1726,6 +1738,9 @@ type ChatCompletionsToResponsesStreamState struct {
 
 	FinishReason string
 	Usage        *ResponsesUsage
+	// EnsureCachedTokens 始终在 input_tokens_details.cached_tokens 写整数
+	// （未知/0 也写 0），供严格 i64 解析的 Responses 客户端（Codex）使用。
+	EnsureCachedTokens bool
 }
 
 // NewChatCompletionsToResponsesStreamState returns an initialized stream state.
@@ -1817,6 +1832,9 @@ func ChatCompletionsChunkToResponsesEvents(
 	}
 	if chunk.Usage != nil {
 		state.Usage = ChatUsageToResponsesUsage(chunk.Usage)
+		if state.EnsureCachedTokens {
+			EnsureResponsesCachedTokens(state.Usage)
+		}
 	}
 
 	var events []ResponsesStreamEvent

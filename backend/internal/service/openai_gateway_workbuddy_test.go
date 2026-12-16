@@ -197,13 +197,16 @@ func TestWorkbuddyForward_StreamTransportAndSSERelay(t *testing.T) {
 	// URL：realm cn → copilot.tencent.com + /v2 单路径。
 	require.Equal(t, "https://copilot.tencent.com/v2/chat/completions", req.URL.String())
 	// UA 三段式（WorkBuddy/<ver> WorkBuddy/<ver> CLI/<ver>）。
-	require.Equal(t, "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0", req.Header.Get("User-Agent"))
-	// 头族：Bearer / X-CodeBuddy-Request / 稳定机器与会话 ID（36 hex）。
+	require.Equal(t, "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0", req.Header.Get("User-Agent"))
+	// 头族（W1）：Bearer / X-CodeBuddy-Request / X-Client-*；不再发 X-Machine-ID/X-Session-ID。
 	require.Equal(t, "Bearer wb-at", req.Header.Get("Authorization"))
 	require.Equal(t, "1", req.Header.Get("X-CodeBuddy-Request"))
-	require.Regexp(t, regexp.MustCompile(`^[0-9a-f]{36}$`), req.Header.Get("X-Machine-ID"))
-	require.Regexp(t, regexp.MustCompile(`^[0-9a-f]{36}$`), req.Header.Get("X-Session-ID"))
-	require.NotEqual(t, req.Header.Get("X-Machine-ID"), req.Header.Get("X-Session-ID"))
+	require.Equal(t, "5.12.3", req.Header.Get("X-Client-Version"))
+	require.Equal(t, "windows", req.Header.Get("X-Client-Platform"))
+	require.Equal(t, "WorkBuddy", req.Header.Get("X-Client-Product"))
+	require.Empty(t, req.Header.Get("X-Machine-ID"))
+	require.Empty(t, req.Header.Get("X-Session-ID"))
+	require.Empty(t, req.Header.Get("Origin"))
 	require.Equal(t, "uid-abc123", req.Header.Get("X-User-Id"))
 	// 会话聚合主键必发。
 	require.Regexp(t, regexp.MustCompile(`^[0-9a-f]{32}$`), req.Header.Get("X-Conversation-Request-ID"))
@@ -242,8 +245,9 @@ func TestWorkbuddyForward_GlobalRealmRoutingAndUA(t *testing.T) {
 
 	require.Equal(t, "https://www.workbuddy.ai/v2/chat/completions", upstream.lastReq.URL.String())
 	// global 平台段品牌是 WorkBuddy AI。
-	require.Equal(t, "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0", upstream.lastReq.Header.Get("User-Agent"))
+	require.Equal(t, "WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0", upstream.lastReq.Header.Get("User-Agent"))
 	require.Equal(t, "www.workbuddy.ai", upstream.lastReq.Header.Get("X-Domain"))
+	require.Equal(t, "workbuddy-ai", upstream.lastReq.Header.Get("X-Client-Product"))
 }
 
 func TestWorkbuddyForward_NonStreamClientAggregatesSSE(t *testing.T) {
@@ -516,14 +520,17 @@ func TestWorkbuddyUpstreamError_ModelBlockedAndAccountFaultPassThrough(t *testin
 // 6021 渠道满载的分流处置（移植自 workbuddy2api-panel 7a8b7a7 / f14f374）：
 // 两者都不罚号；11-128 换号轮转，6021 不轮转且合成 503。
 func TestWorkbuddyUpstreamError_ChannelRefusedAndUpstreamBusy(t *testing.T) {
-	// 11-128 通道拒绝：账号健康，不罚号、换号。
+	// 11-128 建议重发拦截：重发预算耗尽后不罚号、不换号，400 带提示回客户端。
 	repo := &wbRepoRecorder{account: wbGatewayAccount("cn")}
 	svc := wbNewGatewayWithRepo(repo)
+	resp400 := &http.Response{StatusCode: 400, Header: http.Header{}}
 	handled, foErr := svc.handleWorkbuddyUpstreamError(context.Background(), wbErrorContext(), repo.account,
-		&http.Response{StatusCode: 400, Header: http.Header{}},
-		[]byte(`{"code":"11-128","msg":"request illegal"}`), "request illegal", "glm-5.3")
+		resp400, []byte(`{"code":"11-128","msg":"request illegal"}`), "request illegal", "glm-5.3")
 	require.True(t, handled)
-	require.NotNil(t, foErr, "通道拒绝应换号轮转")
+	require.Nil(t, foErr, "建议重发拦截不应换号")
+	require.Equal(t, 400, resp400.StatusCode)
+	bodyBytes, _ := io.ReadAll(resp400.Body)
+	require.Contains(t, string(bodyBytes), "switching accounts will not help")
 	require.Empty(t, repo.setErrors, "通道拒绝不得罚号")
 	require.Empty(t, repo.rateLimited, "通道拒绝不得冷却")
 

@@ -204,6 +204,11 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		return nil, err
 	}
 	responsesResp := apicompat.ChatCompletionsResponseToResponses(ccResp, originalModel, customTools, functionTools, toolSearch, namespaceTools)
+	// Trae：Responses 客户端（Codex 等）严格解析 input_tokens_details.cached_tokens
+	// 为 i64，未知缓存必须兜底整数 0（trae-workbuddy-switch ab2f362）。
+	if account != nil && account.Platform == PlatformTrae && responsesResp != nil && responsesResp.Usage != nil {
+		apicompat.EnsureResponsesCachedTokens(responsesResp.Usage)
+	}
 	s.cacheReasoningItemsFromOutput(responsesResp.Output)
 
 	if s.responseHeaderFilter != nil {
@@ -249,6 +254,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	workbuddyStream := account != nil && account.Platform == PlatformWorkbuddy
 
 	state := apicompat.NewChatCompletionsToResponsesStreamState(originalModel)
+	state.EnsureCachedTokens = account != nil && account.Platform == PlatformTrae
 	state.CustomTools = customTools
 	state.FunctionTools = functionTools
 	state.ToolSearchDeclared = toolSearch

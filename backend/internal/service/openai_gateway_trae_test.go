@@ -112,13 +112,20 @@ func TestCCPlatformTraeToolSchemaRejection(t *testing.T) {
 
 func TestClassifyTraeUpstreamFailure(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, http.StatusUnauthorized, classifyTraeUpstreamFailure(401, "Token expired"))
-	require.Equal(t, http.StatusForbidden, classifyTraeUpstreamFailure(20403, "Token device not match"))
+	// T2（trae-workbuddy-switch 26ab7bc）：默认 auth_401=false，会话过期/凭据被拒
+	// 统一 429（可换号重试）；4023 客户端参数错 400；未知错误 502。
+	require.Equal(t, http.StatusTooManyRequests, classifyTraeUpstreamFailure(401, "Token expired"))
+	require.Equal(t, http.StatusTooManyRequests, classifyTraeUpstreamFailure(20403, "Token device not match"))
 	require.Equal(t, http.StatusTooManyRequests, classifyTraeUpstreamFailure(429, "rate limited"))
 	require.Equal(t, http.StatusTooManyRequests, classifyTraeUpstreamFailure(0, "insufficient credits"))
 	require.Equal(t, http.StatusBadRequest, classifyTraeUpstreamFailure(4001, "param is invalid"))
 	require.Equal(t, http.StatusBadRequest, classifyTraeUpstreamFailure(4023, "model is unknown"))
 	require.Equal(t, http.StatusBadGateway, classifyTraeUpstreamFailure(0, "something else"))
+	// 会话作废永久停调度（kind SessionDead），对外 429。
+	require.Equal(t, http.StatusTooManyRequests, classifyTraeUpstreamFailure(12153, "Offline user session not found"))
+	// 工具历史/参数结构错按请求级 400。
+	require.Equal(t, http.StatusBadRequest, classifyTraeUpstreamFailure(11148, "tool history invalid"))
+	require.Equal(t, http.StatusBadRequest, classifyTraeUpstreamFailure(4027, "must be a json schema"))
 }
 
 // TestForwardAsRawChatCompletions_TraeStream 验证流式请求的 trae 分叉：
@@ -226,8 +233,11 @@ func TestForwardAsRawChatCompletions_TraeUpstreamError(t *testing.T) {
 
 	_, err := svc.forwardAsRawChatCompletions(context.Background(), c, traeTestAccount(), body, "")
 	require.Error(t, err)
-	require.Equal(t, http.StatusBadRequest, rec.Code)
-	require.Contains(t, rec.Body.String(), "model is unknown")
+	// T2：4023 属请求级客户端错误，返回 CCPlatformError（由入站 handler 写出 400）。
+	var platformErr *CCPlatformError
+	require.ErrorAs(t, err, &platformErr)
+	require.Equal(t, http.StatusBadRequest, platformErr.Status)
+	require.Contains(t, platformErr.Message, "model is unknown")
 }
 
 // TestForwardAsRawChatCompletions_TraeMissingCredentials 凭据缺失在建请求

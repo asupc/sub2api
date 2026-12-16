@@ -286,6 +286,7 @@ func (s *OpenAIGatewayService) wrapQoderChatResponse(ctx context.Context, accoun
 		return nil
 	}
 	model := strings.TrimSpace(qoderRequestModel(origBody))
+	realm := qoderAccountRealm(account)
 	var payload map[string]any
 	_ = json.Unmarshal(origBody, &payload)
 	allowed := qoder.ToolNamesFromPayload(payload)
@@ -318,6 +319,7 @@ func (s *OpenAIGatewayService) wrapQoderChatResponse(ctx context.Context, accoun
 			defer closeUpstream()
 			defer pipeWriter.Close()
 			for frame := firstFrame; ; {
+				frame = qoder.PatchUnbilledSSEFrame(frame, model, realm)
 				// Register before the consumer can stop reading on [DONE].
 				if bytes.Equal(frame, []byte("data: [DONE]\n\n")) && onSuccess != nil && streamCtx.Err() == nil {
 					onSuccess()
@@ -360,7 +362,12 @@ func (s *OpenAIGatewayService) wrapQoderChatResponse(ctx context.Context, accoun
 		return s.handleQoderWrappedStreamError(ctx, account, resp, model, aggErr)
 	}
 	_ = resp.Body.Close()
-	payloadBytes, err := json.Marshal(qoderAggregatedToCompletion(agg, model))
+	payload = qoderAggregatedToCompletion(agg, model)
+	qoder.PatchUnbilledField(payload, agg.Usage, model, realm)
+	if qoder.UsageIsUnbilled(agg.Usage) {
+		resp.Header.Set(qoder.UnbilledWarningHeader, qoder.UnbilledHeaderValue(model))
+	}
+	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal qoder aggregated response: %w", err)
 	}

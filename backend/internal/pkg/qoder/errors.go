@@ -450,6 +450,27 @@ const (
 // 排队/额度给中文原因 + 英文分类提示、瞬时故障给重试指引。
 func FriendlyUpstreamError(code int, detail string) (message, errType string) {
 	detail = strings.TrimSpace(detail)
+	// issue #181 / #179：空回合与不完整工具调用给出可读失败原因（不改状态码语义）。
+	if strings.Contains(detail, "missing_tool_name") || strings.Contains(detail, "missing_tool_call") {
+		return "上游工具调用缺少名称或实际调用，已阻止伪装为正常结束；请重试该轮。",
+			"upstream_incomplete_tool_call"
+	}
+	if strings.Contains(detail, "reasoning_only") || strings.Contains(detail, "empty_tool_turn") {
+		return "上游只返回思考或空响应，没有正文及可执行工具调用；本轮未完成，未把思考改成正文。",
+			"upstream_empty_response"
+	}
+	if strings.Contains(detail, "truncated_arguments") {
+		return "上游工具参数被截断或不是合法 JSON；本轮未完整结束，请重试，不会重复已发送的输出。",
+			"upstream_incomplete_tool_call"
+	}
+	if strings.Contains(detail, "invalid JSON arguments") {
+		d := clip(detail, 200)
+		if d == "" {
+			d = "(无详情)"
+		}
+		return "上游生成的工具调用参数不是合法 JSON，本轮**未执行任何工具**；" +
+			"网关已按协议返回失败，请重试该轮。上游详情：" + d, "invalid_tool_arguments"
+	}
 	if IsContentPolicy(detail) {
 		return fmt.Sprintf("上游内容安全审核未通过 (DataInspectionFailed)：输入可能含不当内容，"+
 				"属确定性拒绝、重试无效。请检查/缩短输入（系统提示词、超长历史、"+

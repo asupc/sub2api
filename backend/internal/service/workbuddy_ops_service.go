@@ -45,11 +45,11 @@ type WorkbuddyOpsService struct {
 	oauthService *WorkbuddyOAuthService
 	// settings 平台级任务调度配置存取（nil = 未配置，全部沿用默认）。
 	settings platformOpsSettingStore
-	tasks        []PlatformOpsTask
-	interval     time.Duration
-	stopCh       chan struct{}
-	stopOnce     sync.Once
-	wg           sync.WaitGroup
+	tasks    []PlatformOpsTask
+	interval time.Duration
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
 
 	// now 测试时钟接缝（缺省 time.Now）。
 	now func() time.Time
@@ -315,19 +315,48 @@ func (s *WorkbuddyOpsService) runCheckin(ctx context.Context, account *Account) 
 	if err != nil {
 		return "", err
 	}
-	if err := client.DailyCheckin(ctx, cred); err != nil {
-		if workbuddy.IsAlreadyCheckin(err) {
-			return "今日已签到", nil // 幂等成功
+	// W11：先查签到活动状态（只读，失败 fail-open）。活动可证明已结束则跳过写请求。
+	already := false
+	if act, actErr := client.GetCheckinActivityStatus(ctx, cred); actErr != nil {
+		log.Printf("[WorkbuddyOps] checkin activity status account %d failed (fallback to checkin): %v", account.ID, actErr)
+	} else if workbuddy.CheckinActivityClosed(act, s.now()) {
+		log.Printf("[WorkbuddyOps] checkin account %d skipped: activity ended at %s", account.ID, act.EndTime)
+		return fmt.Sprintf("签到活动已结束（截止 %s），跳过", act.EndTime), nil
+	} else {
+		if act.TodayCheckedIn {
+			already = true
+		} else if !act.Active {
+			log.Printf("[WorkbuddyOps] checkin activity account %d inactive (end=%s), still trying checkin", account.ID, act.EndTime)
 		}
-		return "", fmt.Errorf("daily checkin: %w", err)
 	}
-	// 签到成功：刷新余额（失败不影响签到结果，只记日志）。
-	if snapshot, qerr := s.oauthService.QueryWorkbuddyQuota(ctx, account.ID); qerr != nil {
-		log.Printf("[WorkbuddyOps] checkin quota refresh account %d failed: %v", account.ID, qerr)
-	} else if snapshot != nil {
-		log.Printf("[WorkbuddyOps] checkin ok account %d remain=%d", account.ID, snapshot.Remain)
+	if !already {
+		if err := client.DailyCheckin(ctx, cred); err != nil {
+			if workbuddy.IsAlreadyCheckin(err) {
+				already = true
+			} else {
+				return "", fmt.Errorf("daily checkin: %w", err)
+			}
+		}
 	}
-	return "签到成功", nil
+	msg := "签到成功"
+	if already {
+		msg = "今日已签到"
+	} else {
+		// 签到成功：刷新余额（失败不影响签到结果，只记日志）。
+		if snapshot, qerr := s.oauthService.QueryWorkbuddyQuota(ctx, account.ID); qerr != nil {
+			log.Printf("[WorkbuddyOps] checkin quota refresh account %d failed: %v", account.ID, qerr)
+		} else if snapshot != nil {
+			log.Printf("[WorkbuddyOps] checkin ok account %d remain=%d", account.ID, snapshot.Remain)
+		}
+	}
+	// W8：自动补签（本月漏签且有补签卡，窗口对齐官方 canMakeup；失败静默不影响签到）。
+	if applied, merr := client.AutoMakeupMissed(ctx, cred); merr != nil {
+		log.Printf("[WorkbuddyOps] auto makeup account %d stopped: %v", account.ID, merr)
+	} else if len(applied) > 0 {
+		log.Printf("[WorkbuddyOps] auto makeup account %d applied: %s", account.ID, strings.Join(applied, ","))
+		msg += "；补签 " + strings.Join(applied, "、")
+	}
+	return msg, nil
 }
 
 // runTravel 猫猫旅行单趟巡检（领奖 / 派出 / 领养，最多一个动作）。
@@ -453,12 +482,7 @@ func (s *WorkbuddyOpsService) runGrowth(ctx context.Context, account *Account) (
 			results = append(results, fmt.Sprintf("mp_tasks: +%.0f 积分", float64(mpEarned)))
 		}
 	}
-	// Buddy 盲盒（hub 937c179）：成长能量充足则开盒（affordable<=0 为正常空闲）。
-	if opened, buddy, err := client.RunBuddyOpen(ctx, cred); err != nil {
-		results = append(results, fmt.Sprintf("buddy_open: %v", err))
-	} else if opened > 0 {
-		results = append(results, fmt.Sprintf("buddy_open: ×%d（%s）", opened, buddy))
-	}
+	// W7：盲盒只在旅行 idle / 领奖成功后由 RunTravelRound 开，不再在成长任务里无条件开。
 	note := fmt.Sprintf("accepted=%d %s", accepted, strings.Join(results, "; "))
 	log.Printf("[WorkbuddyOps] growth account %d %s", account.ID, note)
 	return note, nil

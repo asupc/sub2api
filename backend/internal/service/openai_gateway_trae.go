@@ -137,7 +137,7 @@ func (b *traeStreamBody) Close() error {
 // c 可为 nil（测试/无 gin 上下文场景），此时只跳过 Ops 登记。
 //
 // model 为回显进响应体的模型名（取出站请求体的 model 字段）。
-func (s *OpenAIGatewayService) wrapTraeChatResponse(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, clientStream bool, model string) error {
+func (s *OpenAIGatewayService) wrapTraeChatResponse(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, clientStream bool, model string, declaresTools bool) error {
 	if s == nil || account == nil || resp == nil || resp.Body == nil || resp.StatusCode >= 400 {
 		return nil
 	}
@@ -151,7 +151,7 @@ func (s *OpenAIGatewayService) wrapTraeChatResponse(ctx context.Context, c *gin.
 		closeUpstream := func() { closeOnce.Do(func() { _ = upstreamBody.Close() }) }
 		pipeReader, pipeWriter := io.Pipe()
 		go func() {
-			outcome := trae.StreamConvert(upstreamBody, chatID, model, func(line string) error {
+			outcome := trae.StreamConvertWithOptions(upstreamBody, chatID, model, declaresTools, func(line string) error {
 				_, err := pipeWriter.Write([]byte(line))
 				return err
 			})
@@ -172,7 +172,7 @@ func (s *OpenAIGatewayService) wrapTraeChatResponse(ctx context.Context, c *gin.
 		return nil
 	}
 
-	response, upstreamErr, usage := trae.Aggregate(resp.Body, chatID, model)
+	response, upstreamErr, usage := trae.AggregateWithOptions(resp.Body, chatID, model, declaresTools)
 	if upstreamErr != nil && upstreamErr.Cause != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -231,38 +231,260 @@ func traeToolSchemaRejectionFromHTTP(body []byte) *CCPlatformError {
 	return nil
 }
 
-// classifyTraeUpstreamFailure 把 trae 上游错误（流内 error 事件的业务码或
-// HTTP 状态）映射为等价的 HTTP 状态码：
-//
-//	401 / token 失效           → 401（既有链：failover + 账号处置）
-//	20403 / 040036 设备不匹配   → 403
-//	429 / 配额与积分类          → 429（冷却而非禁用）
-//	4001 / 4023 参数与模型名    → 400（客户端错误，透传不换号）
-//	其余                        → 502（failover）
-func classifyTraeUpstreamFailure(code int64, message string) int {
-	if code == trae.ToolSchemaErrorCode {
-		return http.StatusBadRequest
+// traeErrKind 上游错误治理类别（对齐 trae-workbuddy-switch pool.rs classify_solo/classify_http）。
+type traeErrKind int
+
+const (
+	traeErrNone traeErrKind = iota
+	traeErrSessionDead
+	traeErrAuthExpired
+	traeErrAuthRejected
+	traeErrToolHistory
+	traeErrPlanLimit
+	traeErrPlanLimitModel
+	traeErrBadRequest
+	traeErrSoftRate
+	traeErrNotFound
+	traeErrClient
+	traeErrServer
+	traeErrBusiness
+)
+
+// 会话作废标记（与 WorkBuddy 共用同一常量来源）；命中即 SessionDead（永久）。
+var traeSessionDeadMarkers = []string{"Offline user session not found", "12153"}
+
+func containsTraeSessionDeadMarker(text string) bool {
+	for _, marker := range traeSessionDeadMarkers {
+		if strings.Contains(text, marker) {
+			return true
+		}
 	}
-	msg := strings.ToLower(message)
+	return false
+}
+
+// classifyTraeErrKind 按 SOLO 业务码 + 文案分类（pool.rs classify_solo 同序）。
+func classifyTraeErrKind(code int64, message string) traeErrKind {
+	if containsTraeSessionDeadMarker(message) {
+		return traeErrSessionDead
+	}
+	lower := strings.ToLower(message)
+	if code == 1001 || code == 20101 || strings.Contains(lower, "token expired") ||
+		strings.Contains(lower, "session expired") {
+		return traeErrAuthExpired
+	}
+	if code == 11148 || strings.Contains(lower, "tool history") ||
+		strings.Contains(lower, "tool_history") || strings.Contains(lower, "tool result not found") {
+		return traeErrToolHistory
+	}
+	if code == 1005 || strings.Contains(lower, "plan") {
+		return traeErrPlanLimit
+	}
+	if code == 4001 || strings.Contains(lower, "model config is empty") {
+		return traeErrNone
+	}
+	if code == 4027 || strings.Contains(lower, "must be a json schema") ||
+		strings.Contains(lower, "tool call failed") {
+		return traeErrBadRequest
+	}
+	if code == 4008 || strings.Contains(lower, "quota") ||
+		strings.Contains(lower, "exceeded") || strings.Contains(lower, "rate") {
+		return traeErrSoftRate
+	}
 	switch {
-	case code == 401 || strings.Contains(msg, "unauthorized") || strings.Contains(msg, "token expired"):
-		return http.StatusUnauthorized
-	case code == 20403 || code == 40036 || strings.Contains(msg, "device not match"):
+	case code == 20403 || code == 40036 || strings.Contains(lower, "device not match"):
+		return traeErrAuthRejected
+	case code == 4023 || strings.Contains(lower, "model is unknown") || strings.Contains(lower, "param is invalid"):
+		return traeErrClient
+	case code == 401 || code == 403:
+		return traeErrAuthRejected
+	case code == 429:
+		return traeErrSoftRate
+	case code == 404:
+		return traeErrNotFound
+	case code >= 400 && code < 500:
+		return traeErrClient
+	case code >= 500 && code < 600:
+		return traeErrServer
+	case code == 0:
+		return traeErrNone
+	default:
+		return traeErrBusiness
+	}
+}
+
+// classifyTraeHTTPErrKind 按 HTTP 状态 + 响应体分类（pool.rs classify_http）。
+func classifyTraeHTTPErrKind(status int, body string) traeErrKind {
+	if containsTraeSessionDeadMarker(body) {
+		return traeErrSessionDead
+	}
+	switch {
+	case status == 401 || status == 403:
+		return traeErrAuthRejected
+	case status == 429:
+		return traeErrSoftRate
+	case status == 404:
+		return traeErrNotFound
+	case status >= 500:
+		return traeErrServer
+	case status >= 400:
+		return traeErrClient
+	default:
+		return traeErrNone
+	}
+}
+
+// traeKindStatus 把治理类别映射为对外 HTTP 状态（pool.rs client_error_of_kind 口径：
+// auth_401 默认 false，会话过期/作废/凭据被拒统一 429；code==0 认不出 -> 502）。
+func traeKindStatus(kind traeErrKind, code int64) int {
+	switch kind {
+	case traeErrSessionDead, traeErrAuthExpired, traeErrAuthRejected,
+		traeErrPlanLimit, traeErrSoftRate, traeErrBusiness:
+		return http.StatusTooManyRequests
+	case traeErrPlanLimitModel:
 		return http.StatusForbidden
-	case code == 429 || strings.Contains(msg, "rate limit"):
-		return http.StatusTooManyRequests
-	case strings.Contains(msg, "quota") || strings.Contains(msg, "credit") || strings.Contains(msg, "insufficient"):
-		// 宽口径（含「配额查询失败」等非耗尽语义）：只表示"稍后重试"，不据此罚号。
-		// 账号级积分耗尽判定用严格标记，见 isTraeNoCreditFailure。
-		return http.StatusTooManyRequests
-	case isTraeNoCreditFailure(message):
-		// 中文耗尽文案（「积分不足 / 余额不足」等）不含上行的 ASCII 关键词。
-		return http.StatusTooManyRequests
-	case code == 4001 || code == 4023 || strings.Contains(msg, "param is invalid") || strings.Contains(msg, "model is unknown"):
+	case traeErrServer:
+		return http.StatusBadGateway
+	case traeErrBadRequest, traeErrToolHistory, traeErrNotFound, traeErrClient:
+		return http.StatusBadRequest
+	case traeErrNone:
+		if code == 0 {
+			return http.StatusBadGateway
+		}
 		return http.StatusBadRequest
 	default:
 		return http.StatusBadGateway
 	}
+}
+
+// classifyTraeUpstreamFailure 流内/HTTP 业务码到对外状态码（保留原函数签名）。
+func classifyTraeUpstreamFailure(code int64, message string) int {
+	// 积分耗尽优先于业务码分类（code=0 时 kind 为 None，仍须对外 429）。
+	if isTraeNoCreditFailure(message) {
+		return http.StatusTooManyRequests
+	}
+	kind := classifyTraeErrKind(code, message)
+	return traeKindStatus(kind, code)
+}
+
+// traeKindCode 客户端错误响应的机器码。
+func traeKindCode(kind traeErrKind) string {
+	switch kind {
+	case traeErrToolHistory:
+		return "trae_tool_history_invalid"
+	case traeErrBadRequest:
+		return "trae_upstream_400_bad_request"
+	case traeErrNotFound:
+		return "trae_upstream_not_found"
+	case traeErrClient:
+		return "trae_upstream_client_error"
+	case traeErrNone:
+		return "trae_upstream_model_config_empty"
+	default:
+		return "trae_upstream_error"
+	}
+}
+
+// applyTraeErrorMessagePolicy 按治理类别执行账号处置（pool.rs cooldown_of 口径）：
+//   - SessionDead → status=error（需重新登录/导入凭据），永久停调度；
+//   - PlanLimit → 12h 限流冷却；SoftRate/AuthExpired/AuthRejected/NotFound → 60s；
+//   - Business → 300s；Client/Server → 600s；
+//   - BadRequest/ToolHistory/None → 不冷却。
+func (s *OpenAIGatewayService) applyTraeErrorMessagePolicy(ctx context.Context, account *Account, kind traeErrKind) {
+	if s == nil || s.accountRepo == nil || account == nil {
+		return
+	}
+	actionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if kind == traeErrSessionDead {
+		msg := "trae session dead (12153 / Offline user session not found): re-login or re-import credentials required"
+		if err := s.accountRepo.SetError(actionCtx, account.ID, msg); err != nil {
+			logger.L().Warn("trae session dead: mark account error failed", zap.Int64("account_id", account.ID), zap.Error(err))
+		} else {
+			account.Status = StatusError
+			account.ErrorMessage = msg
+			account.Schedulable = false
+		}
+		return
+	}
+	var cooldown time.Duration
+	switch kind {
+	case traeErrPlanLimit:
+		cooldown = 12 * time.Hour
+	case traeErrSoftRate, traeErrAuthExpired, traeErrAuthRejected, traeErrNotFound:
+		cooldown = 60 * time.Second
+	case traeErrBusiness:
+		cooldown = 300 * time.Second
+	case traeErrClient, traeErrServer:
+		cooldown = 600 * time.Second
+	}
+	if cooldown <= 0 {
+		return
+	}
+	if err := s.accountRepo.SetRateLimited(actionCtx, account.ID, time.Now().Add(cooldown)); err != nil {
+		logger.L().Warn("trae set rate limit failed", zap.Int64("account_id", account.ID), zap.Duration("cooldown", cooldown), zap.Error(err))
+	}
+}
+
+// traeHTTPErrorKind 从 HTTP 错误响应体提取业务 code/message 后再分类。
+func traeHTTPErrorKind(status int, body string) (traeErrKind, int64) {
+	if containsTraeSessionDeadMarker(body) {
+		return traeErrSessionDead, 0
+	}
+	code, _ := strconv.ParseInt(strings.TrimSpace(gjson.Get(body, "code").String()), 10, 64)
+	if code == 0 {
+		code, _ = strconv.ParseInt(strings.TrimSpace(gjson.Get(body, "error.code").String()), 10, 64)
+	}
+	msg := strings.TrimSpace(gjson.Get(body, "message").String())
+	if msg == "" {
+		msg = strings.TrimSpace(gjson.Get(body, "error.message").String())
+	}
+	if msg == "" {
+		msg = strings.TrimSpace(gjson.Get(body, "msg").String())
+	}
+	if code != 0 {
+		return classifyTraeErrKind(code, msg), code
+	}
+	return classifyTraeHTTPErrKind(status, body), 0
+}
+
+// handleTraeUpstreamHTTPError 处理 trae >=400 HTTP 响应。返回 handled=true 表示
+// 已接管（可带 failover/request-scoped 错误）；false 时继续通用 failover 链。
+func (s *OpenAIGatewayService) handleTraeUpstreamHTTPError(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	resp *http.Response,
+	respBody []byte,
+	upstreamMsg string,
+) (bool, error) {
+	kind, code := traeHTTPErrorKind(resp.StatusCode, string(respBody))
+	if kind == traeErrServer {
+		return false, nil // 5xx 交通用 failover 链
+	}
+	status := traeKindStatus(kind, code)
+	if status == http.StatusBadGateway {
+		return false, nil
+	}
+	s.applyTraeErrorMessagePolicy(ctx, account, kind)
+	if status == http.StatusBadRequest {
+		msg := strings.TrimSpace(upstreamMsg)
+		if msg == "" {
+			msg = strings.TrimSpace(string(respBody))
+		}
+		if msg == "" {
+			msg = "trae upstream rejected the request"
+		}
+		return true, markCCPlatformError(c, &CCPlatformError{
+			Status: http.StatusBadRequest, Type: "invalid_request_error",
+			Code: traeKindCode(kind), Message: msg, RequestScoped: true,
+		})
+	}
+	if kind == traeErrAuthExpired {
+		// 默认策略 auth_401=false：429 可重试；文案附 relogin_required 提示（需重新登录）。
+		upstreamMsg = strings.TrimSpace(upstreamMsg) + " (relogin_required)"
+	}
+	errBody, _ := json.Marshal(trae.ErrorBody(strconv.FormatInt(code, 10), strings.TrimSpace(upstreamMsg)))
+	return true, s.newOpenAIAccountFailoverError(account, status, resp.Header, errBody, upstreamMsg, false, false)
 }
 
 // traeNoCreditMarkers 「积分 / 额度耗尽」的上游文案标记（口径同移植源
@@ -339,15 +561,8 @@ func (s *OpenAIGatewayService) handleTraeUpstreamStreamError(ctx context.Context
 	}
 	actionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	kind := classifyTraeErrKind(upstreamErr.Code, upstreamErr.Message)
 	switch {
-	case status == http.StatusUnauthorized:
-		msg := fmt.Sprintf("trae jwt invalid (code=%d): %s", upstreamErr.Code, upstreamErr.Message)
-		if err := s.accountRepo.SetError(actionCtx, account.ID, msg); err != nil {
-			logger.L().Warn("trae chat stream: mark account error failed",
-				zap.Int64("account_id", account.ID),
-				zap.Error(err),
-			)
-		}
 	case isTraeNoCreditFailure(upstreamErr.Message):
 		// 积分耗尽：上游不会自愈，继续调度只会每次撞墙（线上实测：积分归零后
 		// 仍被调度了 27 分钟、几十次 400~700ms 的立即拒绝，且全部计为"成功"）。
@@ -362,6 +577,8 @@ func (s *OpenAIGatewayService) handleTraeUpstreamStreamError(ctx context.Context
 			account.ErrorMessage = TraeNoCreditReason
 			account.Schedulable = false
 		}
+	default:
+		s.applyTraeErrorMessagePolicy(ctx, account, kind)
 	}
 }
 
@@ -378,15 +595,16 @@ func markTraeStreamErrorForOps(c *gin.Context, account *Account, upstreamErr *tr
 	}
 	code := strconv.FormatInt(upstreamErr.Code, 10)
 	errType := "upstream_error"
+	kind := classifyTraeErrKind(upstreamErr.Code, upstreamErr.Message)
 	switch {
 	case upstreamErr.Cause == nil && isTraeNoCreditFailure(upstreamErr.Message):
 		errType = "insufficient_quota"
-	case status == http.StatusUnauthorized:
+	case kind == traeErrSessionDead || kind == traeErrAuthExpired || kind == traeErrAuthRejected || status == http.StatusUnauthorized:
 		errType = "authentication_error"
-	case status == http.StatusTooManyRequests:
-		errType = "rate_limit_error"
 	case status == http.StatusBadRequest:
 		errType = "invalid_request_error"
+	case status == http.StatusTooManyRequests:
+		errType = "rate_limit_error"
 	}
 	setOpsUpstreamError(c, int(upstreamErr.Code), message, fmt.Sprintf(`{"code":%s,"message":%q}`, code, message))
 	if account != nil {

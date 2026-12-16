@@ -205,7 +205,7 @@ func deepNormalizeSchema(s map[string]any) map[string]any {
 	}
 	// 6. pattern 转义修复（`\_` 与 JS 的 `\uXXXX`）。
 	if p, ok := s["pattern"].(string); ok {
-		if fixed, compiled := re2Pattern(p); compiled {
+		if fixed, compiled := re2Pattern(p); compiled && !nulPattern.MatchString(fixed) && !strings.ContainsRune(fixed, 0) {
 			s["pattern"] = fixed
 		} else {
 			delete(s, "pattern")
@@ -346,6 +346,9 @@ func schemaBool(v any) (bool, bool) {
 	}
 	return false, false
 }
+
+// nulPattern 匹配 pattern 里对 NUL 码位的引用（issue #333；字节级取自源 payload.go）。
+var nulPattern = regexp.MustCompile(`\\x\{0+\}|\\x00|\\u0{4}|\\u\{0+\}`)
 
 // reuEscape 匹配 pattern 里的 JS `\uXXXX` / `\u{XXXX}` 转义。
 var reuEscape = regexp.MustCompile(`\\u\{?[0-9A-Fa-f]{4,6}\}?`)

@@ -268,14 +268,17 @@ func TestStreamConvertAlwaysSendsDone(t *testing.T) {
 		lines = append(lines, line)
 		return nil
 	})
-	if len(lines) != 2 {
-		t.Fatalf("got %d 行, want 2", len(lines))
+	if len(lines) != 3 {
+		t.Fatalf("got %d 行, want 3（正文 + 截断错误帧 + [DONE]）: %v", len(lines), lines)
 	}
-	if lines[1] != "data: [DONE]\n\n" {
-		t.Errorf("末行 = %q", lines[1])
+	if lines[2] != "data: [DONE]\n\n" {
+		t.Errorf("末行 = %q", lines[2])
 	}
 	if !outcome.SawDone {
 		t.Error("断流也必须 SawDone")
+	}
+	if outcome.Error == nil || outcome.Error.Code != 502 {
+		t.Errorf("无结束标记 EOF 必须记 502 截断: %+v", outcome.Error)
 	}
 }
 

@@ -85,6 +85,7 @@ func (c *Client) UserResourceDetailedWithExpiry(ctx context.Context, cred Creden
 					CycleCapacitySize   int64  `json:"CycleCapacitySize"`
 					CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
 					CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+					CapacityUnit        string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -94,6 +95,9 @@ func (c *Client) UserResourceDetailedWithExpiry(ctx context.Context, cred Creden
 	}
 	out := &Balance{}
 	for _, acct := range resp.Response.Data.Accounts {
+		if !isCreditUnit(acct.CapacityUnit) {
+			continue
+		}
 		r, _, size := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -228,6 +232,12 @@ func (c *Client) enterpriseResource(ctx context.Context, cred Credentials, soon 
 	return out, nil
 }
 
+// isCreditUnit 计量单位是否为积分；资源点包（"point"）同列在 Accounts 里，但属于另一套余额。
+func isCreditUnit(unit string) bool {
+	u := strings.ToLower(strings.TrimSpace(unit))
+	return u == "" || u == "credits" || u == "credit"
+}
+
 // respAccount 供 packageRemainUsed 解析的套餐字段。
 type respAccount struct {
 	CapacityRemain      int64
@@ -352,6 +362,7 @@ func (c *Client) CreditPackages(ctx context.Context, cred Credentials) ([]Credit
 					PackageCode    string `json:"PackageCode"`
 					SubProductCode string `json:"SubProductCode"`
 					SubProductName string `json:"SubProductName"`
+					CapacityUnit   string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -363,6 +374,9 @@ func (c *Client) CreditPackages(ctx context.Context, cred Credentials) ([]Credit
 	out := make([]CreditPackage, 0, len(packs))
 	var sumRemain, sumSize int64
 	for _, p := range packs {
+		if !isCreditUnit(p.CapacityUnit) {
+			continue
+		}
 		cp := CreditPackage{
 			Name:           p.PackageName,
 			PackageCode:    p.PackageCode,

@@ -1625,6 +1625,10 @@ func (s *adminServiceImpl) ClearAccountError(ctx context.Context, id int64) (*Ac
 	if err := s.accountRepo.ClearError(ctx, id); err != nil {
 		return nil, err
 	}
+	// Trae：手动解除错误/冷却时同步清掉当日签到终态（9074 等），允许重新签到。
+	if current != nil && current.Platform == PlatformTrae {
+		clearTraeCheckinTerminal(ctx, s.accountRepo, current)
+	}
 	if err := s.accountRepo.ClearRateLimit(ctx, id); err != nil {
 		return nil, err
 	}

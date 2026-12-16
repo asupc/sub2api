@@ -13,6 +13,9 @@ package workbuddy
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -25,6 +28,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/andybalholm/brotli"
 )
 
 // 上游基址（realm 路由表，来源：workbuddy2api-panel internal/upstream/client.go New()）。
@@ -89,6 +94,60 @@ func (c *Client) Now() time.Time {
 
 // httpc 返回注入的 http client。
 func (c *Client) httpc() *http.Client { return c.httpClient }
+
+// decodeResponseBody 按 Content-Encoding 解压响应体（CommonHeaders/BillingHeaders
+// 显式声明 Accept-Encoding 后 net/http 不再透明解压）。
+func decodeResponseBody(resp *http.Response, raw []byte) ([]byte, error) {
+	enc := ""
+	if resp != nil {
+		enc = strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	}
+	if enc == "" || enc == "identity" || len(raw) == 0 {
+		return raw, nil
+	}
+	parts := strings.Split(enc, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		e := strings.TrimSpace(parts[i])
+		var err error
+		switch e {
+		case "", "identity":
+			continue
+		case "gzip", "x-gzip":
+			var zr *gzip.Reader
+			zr, err = gzip.NewReader(bytes.NewReader(raw))
+			if err == nil {
+				raw, err = io.ReadAll(zr)
+				_ = zr.Close()
+			}
+		case "deflate":
+			if zlibReader, zerr := zlib.NewReader(bytes.NewReader(raw)); zerr == nil {
+				raw, err = io.ReadAll(zlibReader)
+				_ = zlibReader.Close()
+			} else {
+				fr := flate.NewReader(bytes.NewReader(raw))
+				raw, err = io.ReadAll(fr)
+				_ = fr.Close()
+			}
+		case "br":
+			raw, err = io.ReadAll(brotli.NewReader(bytes.NewReader(raw)))
+		default:
+			return nil, fmt.Errorf("unsupported content encoding %q", e)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode %s failed: %w", e, err)
+		}
+	}
+	return raw, nil
+}
+
+// readDecodedBody 读取响应体并按 Content-Encoding 解压。
+func readDecodedBody(resp *http.Response, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return nil, err
+	}
+	return decodeResponseBody(resp, raw)
+}
 
 // chatBase 按 realm 返回 chat/growth 域基址。CN 域支持 WB_CN_CHAT_BASE 环境变量
 // 覆盖（移植自 workbuddy2api-panel 7fcc20a cn.chat_base：官方桌面端已改用
@@ -175,7 +234,7 @@ func (c *Client) doJSONRaw(ctx context.Context, req *http.Request) (apiEnvelope,
 		return zero, nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := readDecodedBody(resp, 1<<20)
 	if err != nil {
 		return zero, nil, fmt.Errorf("read body: %w", err)
 	}
@@ -293,7 +352,7 @@ func (c *Client) RefreshToken(ctx context.Context, cred Credentials) (Credential
 //   - 上游强制 stream:true（非流式会被拒），网关靠 stream_options.include_usage
 //     让末帧带 usage（PrepareChatBody 已注入）。
 func (c *Client) ChatStreamContext(ctx context.Context, cred Credentials, body []byte, meta ChatMeta) (*http.Response, error) {
-	prepared := PrepareChatBody(cred, body, meta.ConversationID)
+	prepared := PrepareChatBodyWithSession(cred, body, meta.ConversationID, meta.CacheKeyID)
 	if cred.IsGlobal() {
 		prepared = ensureConsoleSystem(prepared)
 	}
@@ -364,7 +423,28 @@ const gptMinMaxTokens = 16
 //  12. 注入 prompt_cache_key（上游前缀缓存命中可降费 ~17x）。
 //
 // body 不可解析时原样返回（坏 body 不在这里二次错误化，交给上游报真实参数错）。
+// SessionHeader 客户端声明的会话 ID 请求头（对齐 BuddyHub X-BuddyHub-Session-ID）。
+const SessionHeader = "X-BuddyHub-Session-ID"
+
+// SessionKeyFromHeader 把客户端声明的会话头派生为定长稳定键（"h-"+sha256 hex32）。
+// 空头返回空串；头值优先于 body 会话字段与内容派生键（压缩历史后仍稳定）。
+func SessionKeyFromHeader(sessionID string) string {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(sessionID))
+	return "h-" + hex.EncodeToString(sum[:16])
+}
+
+// PrepareChatBody 组装出站 chat 请求体（保持既有签名：无显式会话头覆盖）。
 func PrepareChatBody(cred Credentials, body []byte, conversationID string) []byte {
+	return PrepareChatBodyWithSession(cred, body, conversationID, "")
+}
+
+// PrepareChatBodyWithSession 同 PrepareChatBody，但允许显式会话头派生键
+// sessionKey 优先于 body 的 conversation_id / conversationId（W9）。
+func PrepareChatBodyWithSession(cred Credentials, body []byte, conversationID, sessionKey string) []byte {
 	if len(body) == 0 {
 		return body
 	}
@@ -392,6 +472,8 @@ func PrepareChatBody(cred Credentials, body []byte, conversationID string) []byt
 	// 上游渠道校验（400 code 11128）按逐字精确匹配拦截客户端指纹句
 	// （Claude Code system prompt 身份句 / x-anthropic-billing-header 归因行 /
 	// 裸 11128 反探测串等），见 sanitize.go。放在全部归一化之后、marshal 之前。
+	// 工具描述同样洗身份句/品牌词（issue #337）：identity 档下也恒开。
+	sanitizeTools(obj["tools"])
 	if msgs, ok := obj["messages"].([]any); ok {
 		// 思考片段剔除（源项目 payload.go dropReasoningContentParts 同位）：Codex 等
 		// 客户端经 Responses→chat 转换后，助手历史里会带 reasoning_text/reasoning 片段，
@@ -421,7 +503,7 @@ func PrepareChatBody(cred Credentials, body []byte, conversationID string) []byt
 	if err != nil {
 		return body
 	}
-	return injectPromptCacheKey(out, cred.UID, conversationID)
+	return injectPromptCacheKey(out, cred.UID, conversationID, sessionKey)
 }
 
 // translateMaxCompletionTokens 把 OpenAI 别名 max_completion_tokens 翻译为上游认的
@@ -676,7 +758,7 @@ func ensureConsoleSystem(body []byte) []byte {
 // 安全约束——按账号隔离：生成键格式 `wb2a-<uid8>-<convHex>`，uid8 是账号 UID
 // 前 8 字符（跨账号缓存键绝不碰撞，否则会命中错账号的前缀缓存、泄露对方对话）。
 // body 不可解析时原样返回。
-func injectPromptCacheKey(body []byte, uid, conversationID string) []byte {
+func injectPromptCacheKey(body []byte, uid, conversationID, sessionKey string) []byte {
 	if len(body) == 0 {
 		return body
 	}
@@ -688,7 +770,10 @@ func injectPromptCacheKey(body []byte, uid, conversationID string) []byte {
 		return body
 	}
 	conv := strings.TrimSpace(conversationID)
-	if v := strField(obj, "conversation_id"); v != "" {
+	if k := strings.TrimSpace(sessionKey); k != "" {
+		// 显式会话头派生键优先于 body 会话字段（上下文压缩后保持稳定，W9）。
+		conv = k
+	} else if v := strField(obj, "conversation_id"); v != "" {
 		conv = v
 	} else if v := strField(obj, "conversationId"); v != "" {
 		conv = v

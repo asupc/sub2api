@@ -187,3 +187,35 @@
 - **依赖/构建链**：Go 1.27.5；`go mod tidy` 无额外变更；Dockerfile `GOLANG_IMAGE=golang:1.27.5-alpine`；pnpm/前端依赖无变化（无 lock 变更）。
 - **验证**：后端 `go build ./...`、`go vet ./...` 通过；`go test -tags=unit ./...` 仅余 8 项 CLAUDE.md 存量失败（`TestResolveGeminiThinkingVariant`、`TestConfiguredUpstreamModelsForCapabilitySyncSkipsInjectedAntigravityPassthroughs`、`TestApplyOpenAICompatModelNormalization`、`TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage`、`TestNormalizeAnthropicHistoryToolInputUnwrapsDoubleEncoding`、`TestRealmFallbacks`、`TestRecoverTruncatedEchoSwallowed`、`TestSchedulerMetadataKeepsOpenAICapabilities`）与时间敏感项 `TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort`；两条 composite 存量失败本次未复现。前端 `vue-tsc --noEmit`、`vue-tsc -b`、`vitest run`（305 文件 / 2567 用例）、`vite build` 全绿（本机无 pnpm，直接调用 `node_modules/.bin`）。版本一致性：`backend/cmd/server/VERSION`=0.2.29、`resolve-version.sh`=0.2.29、上游 tag `v0.2.29`。
 - **合并影响**：支付链路与 en 语言包零变更；无数据库迁移；高冲突面 `openai_gateway_request_body.go`、`openai_compat_model.go`、`openai_gateway_forward.go`、`openai_gateway_usage.go` 等已按二开语义保留并通过构建/单测。
+
+- **12-16 平台移植源同步（workbuddy2api-panel / qoder2api-hub / trae-workbuddy-switch）**：
+  - **来源区间与提交**：
+    - WorkBuddy `workbuddy2api-panel`：上次同步 `9585d086` → HEAD `1f1e9fa9`（2026-12-16，151 提交；PORTER-BASE 仍锚定 `a19c78fc`，因自动续写/救援体系未结暂不推进）。
+    - Qoder `qoder2api-hub`：上次同步 `f915fc9f` → HEAD `56a01047`（2026-12-16；PORTER-BASE 仍锚定 `f0b41e46`，因 Responses 托管工具/外部搜索未结暂不推进）。
+    - Trae `trae-workbuddy-switch`：基准 `b9e4fbb5` → HEAD `91fe172d`（2026-12-16；本次已全部裁决并推进基准）。
+  - **已移植项**：
+    - **WorkBuddy（W1/W2/W3/W4/W5/W5b/W6/W7/W8/W9/W11）**：
+      - W1 出站指纹头族对齐：版本 CN `5.12.3` / global `5.12.4`、CLI `2.181.0`；X-Client-* 双 realm（global product `workbuddy-ai`）；移除机器/会话 ID 与浏览器头；RPC/billing/checkin UA 分层（checkin 路径 CN `WorkBuddy/<ver>`）；`headers.go`、`client.go`。
+      - W2/W3/W4/W6 小修包：余额/积分包按 `CapacityUnit` 过滤非积分单位（`billing.go`）；工具 schema `pattern` 拒绝 NUL 码位引用（`tool_schema.go`）；工具描述走身份脱敏（`sanitize.go`、`client.go`）；SSE `choices:[]` 补空 delta choice（`openai_gateway_workbuddy.go`、`openai_gateway_chat_completions_raw.go`）。
+      - W5 11-128 建议重发：同号同 body 最多重发 2 次（400ms/800ms），耗尽后 400 带“换号无效”提示，不罚号/不换号（`advisory.go`、`openai_gateway_workbuddy.go`、`openai_gateway_cc_pipeline.go`）。
+      - W5b 图片整形：`ShapeChatBody` 去重/限量/字节预算驱逐/OverBudget 413，env `WB2A_SHAPE_MAX_BYTES`/`WB2A_SHAPE_MAX_IMAGES`（`shape.go`、`openai_gateway_cc_pipeline.go`）。
+      - W7/W8/W11 运维包：旅行仅在 arrived 领奖后 / idle 派出前开盲盒（`tasks.go`、`workbuddy_ops_service.go`）；连登 `launch_date`/`makeup_dates` 窗口 + 自动补签（`tasks.go`、`workbuddy_ops_service.go`）；签到活动三态预检（active/end_time 判关闭）提前短路（`tasks.go`、`workbuddy_ops_service.go`）。
+      - W9 会话缓存键：`X-BuddyHub-Session-ID` → `h-`+sha256 稳定键，优先于 body 会话字段并回填 `X-Conversation-ID`（`client.go`、`headers.go`、`openai_gateway_workbuddy.go`、CC 漏斗/raw 路径）。
+    - **Qoder（Q1/Q2/Q3/T8/T9）**：
+      - Q1/Q2/Q3：结构化工具历史白名单补 `minimax`/`mmodel`（`baseprompt.go`）；活动条目 `achievement_completed` 三态指针 + 明确证据判定卡成就 + 桌面端登录引导（`accounts.go`）；签到/SSE 守卫三态 fail-closed：无名工具调用改 `missing_tool_name`、空回合/仅思考/缺工具调用/截断参数分别给出 `reasoning_only`/`empty_tool_turn`/`missing_tool_call`/`truncated_arguments`（`sse.go`、`errors.go`）。
+      - T8 出站脱敏：对齐 Trae `outbound::sanitize` 表，新增 ZCode/Harness 身份句、大小写不敏感 header/kv 清理（规则由脚本字节级提取生成 `sanitize_rules_generated.go`、`baseprompt.go`）。
+      - T9 未计费提示：`usage.billable=false` 时流式/非流式附加 `x_buddy_switch_unbilled_model` 字段与响应头，不改状态码/usage（`unbilled.go`、`openai_gateway_qoder.go`）。
+    - **Trae（T1/T2/T3/T4/T5/T6）**：
+      - T1：token 续期窗口改为 240h（`trae_oauth_service.go`）。
+      - T2：错误治理分类对齐 `pool.rs`（SessionDead 永久罚停；AuthExpired/AuthRejected/PlanLimit/SoftRate/Business 429；4023 客户端 400；11148/4027 请求级 400；Server 502），含 `relogin_required` 与 HTTP/流内统一处置（`openai_gateway_trae.go`、`openai_gateway_source_integrated_errors.go`）。
+      - T3：签到三态与设备：claim 体 `{"req_source":1}`、解析 `credits`/`extra_credits`；9095 done / 9074 ineligible；code=0 必须回读 `checked_in==true` 才算成功（未翻转 ineligible、读回未知不落终态）；同变体共享设备号回落逐账号派生；当日终态写入 `extra["trae_checkin_terminal"]` 并短路，手动清错（`ClearAccountError`）清除终态（`checkin.go`、`usage.go`、`trae_ops_service.go`、`admin_account.go`）。
+      - T4：请求归一化（孤儿工具结果/空结果占位/图片搬 user/并行结果重排/相邻同角色合并/tool_choice=none 历史转文本/工具名大小写保留）+ Kimi JSON Schema 重写（本地 `$ref` 内联与环保留、单支 anyOf/oneOf 塌陷、enum 补 type、去根 `$schema`）（`payload.go`）。
+      - T5：SSE 修复：ReasoningGate 累计/增量去重（8KB 窗口、UTF-8 边界安全）、裸 `data: [DONE]` 终态与命名 done 统一收尾且不重复、截断 EOF 502、`length` 丢弃残缺工具调用、文本工具标签扫描（GLM/Kimi/Qwen/Anthropic，代码围栏透传、空块保留、按声明 tools + 模型/env `BUDDY_SWITCH_TRAE_TEXT_TOOL_SCAN` 门控）（`sse.go`、`text_tools.go`、`openai_gateway_trae.go`、CC 漏斗）。
+      - T6：Responses `input_tokens_details.cached_tokens` 对 Trae 兜底整数 0（保留内部缓存三态账本语义）（`apicompat/types.go`、`apicompat/chatcompletions_responses_bridge.go`、`openai_gateway_responses_chat_fallback.go`）。
+  - **未移植/跳过项**：
+    - WorkBuddy W10 DSML 残片处理：用户未选择，未实现。
+    - WorkBuddy 自动续写/救援体系、Qoder Responses 托管工具/外部搜索：既有暂缓大项，继续阻塞对应 PORTER-BASE 推进。
+    - 源仓库中 UI/CI/部署/文档/面板类提交不适用，未移植。
+  - **测试**：新增 `pkg/{qoder,workbuddy,trae,apicompat}` 与 `service` 的 2026-12-16 回归测试；更新 W1 头族、W5 拦截语义、Qoder 无名工具 fail-closed、Trae 分类/续期/签到请求体与截断 SSE 等旧断言。
+  - **验证**：Go 1.27.5 `go build ./...`、`go vet ./...` 通过；`go test -tags=unit ./...`（临时移走 `config.yaml`/`data/config.yaml` 后恢复）仅余 CLAUDE.md 存量失败（`TestNormalizeAnthropicHistoryToolInputUnwrapsDoubleEncoding`、`TestRealmFallbacks`、`TestRecoverTruncatedEchoSwallowed`、`TestSchedulerMetadataKeepsOpenAICapabilities`、`TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage`、`TestResolveGeminiThinkingVariant`、`TestConfiguredUpstreamModelsForCapabilitySyncSkipsInjectedAntigravityPassthroughs`、`TestApplyOpenAICompatModelNormalization`）及已知时间敏感项 `TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort`；三平台包与 apicompat 新增用例全部通过。
+  - **合并影响**：`pkg/{qoder,workbuddy,trae}` 与三平台服务为纯二开；`apicompat/types.go`、`apicompat/chatcompletions_responses_bridge.go`、`openai_gateway_responses_chat_fallback.go` 有新增字段/分支，上游同步时保留 `EnsureCachedTokens`（仅 Trae 启用）与 `CachedTokensPresent` 序列化语义；`admin_account.go` 仅新增 Trae 终态清理钩子；无迁移、无前端改动；`UPSTREAM-BASE` 与 `VERSION` 不变。
