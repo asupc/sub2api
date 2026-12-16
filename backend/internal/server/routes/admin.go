@@ -571,6 +571,7 @@ func registerWorkbuddyOAuthRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		workbuddy.POST("/oauth/login-poll", h.Admin.WorkbuddyOAuth.PollLogin)
 		workbuddy.POST("/oauth/create-from-oauth", h.Admin.WorkbuddyOAuth.CreateAccountFromOAuth)
 		workbuddy.POST("/accounts/:id/refresh", h.Admin.WorkbuddyOAuth.RefreshAccountToken)
+		workbuddy.POST("/accounts/:id/reauthorize", h.Admin.WorkbuddyOAuth.ReauthorizeAccount)
 		workbuddy.GET("/accounts/:id/quota", h.Admin.WorkbuddyOAuth.QueryQuota)
 	}
 }

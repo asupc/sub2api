@@ -134,6 +134,12 @@ func (s *WorkbuddyOAuthService) sweepLoginSessionsLocked(now time.Time) {
 	}
 }
 
+// WorkbuddySessionStrikesResetExtra 重新授权成功后清零 session dead 容忍计数。
+// 调用方把返回值交给 UpdateAccountExtra（key 级合并，不影响其它运营字段）。
+func WorkbuddySessionStrikesResetExtra() map[string]any {
+	return map[string]any{workbuddySessionStrikesExtraKey: 0}
+}
+
 // BuildAccountCredentials 由登录凭证构造账号 credentials（强制 api_protocol=adaptive，
 // 使任意入站协议收敛到 raw Chat Completions 漏斗的 workbuddy 分叉）。
 func (s *WorkbuddyOAuthService) BuildAccountCredentials(cred *workbuddy.Credentials) map[string]any {
