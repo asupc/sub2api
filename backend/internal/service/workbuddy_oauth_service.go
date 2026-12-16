@@ -38,6 +38,7 @@ type WorkbuddyOAuthService struct {
 	refreshAPI      *OAuthRefreshAPI
 	refresher       *WorkbuddyTokenRefresher
 	creditAnalytics *WorkbuddyCreditAnalyticsService
+	modelCatalog    workbuddyModelCatalogCache
 
 	mu       sync.Mutex
 	sessions map[string]*workbuddyLoginSession // state → 会话

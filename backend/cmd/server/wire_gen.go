@@ -310,7 +310,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	workbuddyOAuthHandler := admin.NewWorkbuddyOAuthHandler(workbuddyOAuthService, adminService)
 	workbuddyCreditRepository := repository.NewWorkbuddyCreditRepository(db)
 	workbuddyCreditAnalyticsService := service.ProvideWorkbuddyCreditAnalyticsService(workbuddyCreditRepository, accountRepository, workbuddyOAuthService, openAIGatewayService)
-	workbuddyCreditHandler := admin.NewWorkbuddyCreditHandler(workbuddyCreditAnalyticsService, workbuddyOAuthService, accountRepository)
+	workbuddyCreditHandler := admin.NewWorkbuddyCreditHandler(workbuddyCreditAnalyticsService, workbuddyOAuthService, accountRepository, settingService)
 	qoderOAuthHandler := admin.NewQoderOAuthHandler(qoderOAuthService)
 	upstreamBillingProbeService := service.ProvideUpstreamBillingProbeService(accountRepository, accountTestService, settingService, leaderLockCache, db)
 	openCodeGoUsageService := service.ProvideOpenCodeGoUsageService(accountRepository, httpUpstream, settingService, leaderLockCache, db)

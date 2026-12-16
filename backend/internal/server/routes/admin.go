@@ -583,6 +583,9 @@ func registerWorkbuddyCreditRoutes(admin *gin.RouterGroup, h *handler.Handlers) 
 	}
 	credits := admin.Group("/credits")
 	{
+		credits.GET("/models", h.Admin.WorkbuddyCredit.Models)
+		credits.GET("/thinking-policy", h.Admin.WorkbuddyCredit.ThinkingPolicy)
+		credits.PUT("/thinking-policy", h.Admin.WorkbuddyCredit.UpdateThinkingPolicy)
 		credits.GET("/overview", h.Admin.WorkbuddyCredit.Overview)
 		credits.GET("/packages", h.Admin.WorkbuddyCredit.Packages)
 		credits.GET("/balance-history", h.Admin.WorkbuddyCredit.BalanceHistory)

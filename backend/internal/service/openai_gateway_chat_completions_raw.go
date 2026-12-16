@@ -233,7 +233,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 		if credErr != nil {
 			return nil, fmt.Errorf("parse workbuddy credentials: %w", credErr)
 		}
-		upstreamBody = prepareWorkbuddyForwardBody(workbuddyCred, account, upstreamBody, workbuddySessionKey(c))
+		upstreamBody = s.prepareWorkbuddyGatewayBody(ctx, workbuddyCred, account, upstreamBody, workbuddySessionKey(c))
 		SetActualOpenAIUpstreamEndpoint(c, workbuddyChatEndpointPath)
 	}
 	// Record the final provider-normalized effort, so usage and pricing match

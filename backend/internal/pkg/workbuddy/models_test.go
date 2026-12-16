@@ -26,7 +26,7 @@ const enterpriseModelsPayload = `{"code":0,"data":{
 // v3ConfigPayload /v3/config 样例（含试用横幅）。
 const v3ConfigPayload = `{"code":0,"data":{
   "models":[
-    {"id":"glm-5.2","name":"GLM-5.2-v3","maxOutputTokens":16384,"reasoning":{"supportedEfforts":["high","xhigh","max"],"defaultEffort":"high"}},
+    {"id":"glm-5.2","name":"GLM-5.2-v3","maxOutputTokens":16384,"maxInputTokens":200000,"credits":"1.5","supportsToolCall":true,"supportsImages":true,"supportsReasoning":true,"reasoning":{"supportedEfforts":["high","xhigh","max"],"defaultEffort":"high","canDisableThinking":true}},
     {"id":"gpt-5.5","name":"GPT-5.5","maxOutputTokens":65536},
     {"id":"hy4-preview","name":"HY4 Preview","maxOutputTokens":32768}
   ],
@@ -78,6 +78,10 @@ func TestFetchModelsCN(t *testing.T) {
 		if _, ok := byID[id]; ok {
 			t.Errorf("不应包含 %q", id)
 		}
+	}
+	if m := byID["glm-5.2"]; m.MaxInputTokens != 200000 || m.MaxOutputTokens != 16384 || m.Credits != "1.5" ||
+		!m.SupportsVision || !m.SupportsTools || !m.SupportsReasoning || !m.CanDisableThinking || m.DefaultEffort != "high" {
+		t.Errorf("v3 capability metadata lost: %+v", m)
 	}
 	// v3 权威：glm-5.2 的 Efforts 取 v3 版（3 档）。
 	if got := byID["glm-5.2"].Efforts; len(got) != 3 {

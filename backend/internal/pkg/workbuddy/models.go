@@ -17,11 +17,22 @@ import (
 	"sync"
 )
 
-// ModelInfo 动态模型信息（本包的精简产出契约：ID + 展示名 + 推理档位）。
+// ModelInfo is a WorkBuddy chat model and its advertised capabilities.
 type ModelInfo struct {
-	ID      string   // 模型 id（出站 model 字段取值）
-	Display string   // 展示名（上游 name；缺失回落 ID）
-	Efforts []string // reasoning.supportedEfforts（远端缺失时按 realm 静态表兜底）
+	ID                 string   `json:"id"`
+	Display            string   `json:"display"`
+	Efforts            []string `json:"efforts,omitempty"`
+	DefaultEffort      string   `json:"default_effort,omitempty"`
+	CanDisableThinking bool     `json:"can_disable_thinking,omitempty"`
+	Description        string   `json:"description,omitempty"`
+	Vendor             string   `json:"vendor,omitempty"`
+	Credits            string   `json:"credits,omitempty"`
+	MaxInputTokens     int64    `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens    int64    `json:"max_output_tokens,omitempty"`
+	SupportsVision     bool     `json:"supports_vision,omitempty"`
+	SupportsTools      bool     `json:"supports_tools,omitempty"`
+	SupportsReasoning  bool     `json:"supports_reasoning,omitempty"`
+	IsDefault          bool     `json:"is_default,omitempty"`
 }
 
 // 模型目录探测 UA 常量。/v3/config 端点对 UA 敏感且**不同 UA 下发不同模型集合**：
@@ -67,10 +78,21 @@ type dynModelEntry struct {
 
 // modelInfo 按解析条目构造 ModelInfo（dynEntry→ModelInfo 映射的单一事实来源）。
 func (m dynModelEntry) modelInfo() ModelInfo {
+	name := m.Name
+	if name == "" {
+		name = m.ID
+	}
+	defaultEffort := m.Reasoning.DefaultEffort
+	if defaultEffort == "" {
+		defaultEffort = m.Reasoning.Effort
+	}
 	return ModelInfo{
-		ID:      m.ID,
-		Display: m.Name,
-		Efforts: m.Reasoning.SupportedEfforts,
+		ID: m.ID, Display: name, Efforts: m.Reasoning.SupportedEfforts,
+		DefaultEffort: defaultEffort, CanDisableThinking: m.Reasoning.CanDisableThinking && !m.OnlyReasoning,
+		Description: m.Description, Vendor: m.Vendor, Credits: m.Credits,
+		MaxInputTokens: m.MaxInputTokens, MaxOutputTokens: m.MaxOutputTokens,
+		SupportsVision: m.SupportsImages, SupportsTools: m.SupportsTool,
+		SupportsReasoning: m.SupportsReason || m.OnlyReasoning, IsDefault: m.IsDefault,
 	}
 }
 
@@ -314,7 +336,7 @@ func (c *Client) fetchV3ConfigModelMap(ctx context.Context, cred Credentials, ua
 	}
 	out := make(map[string]ModelInfo, len(env.Data.Models))
 	for _, m := range env.Data.Models {
-		if strings.TrimSpace(m.ID) == "" || nonChatModel(m.ID, m.MaxOutputTokens, m.Tags) {
+		if m.Disabled || strings.TrimSpace(m.ID) == "" || nonChatModel(m.ID, m.MaxOutputTokens, m.Tags) {
 			continue
 		}
 		out[m.ID] = m.modelInfo()
@@ -544,7 +566,7 @@ func FallbackModels(realm string) []ModelInfo {
 		for _, id := range GlobalModelNames {
 			mi := ModelInfo{ID: id, Display: id}
 			if cap, ok := staticEffortCap(realm, id); ok {
-				mi.Efforts = cap.efforts
+				mi.Efforts, mi.DefaultEffort = cap.efforts, cap.defaultEffort
 			}
 			out = append(out, mi)
 		}
@@ -557,7 +579,7 @@ func FallbackModels(realm string) []ModelInfo {
 	sort.Strings(ids)
 	out := make([]ModelInfo, 0, len(ids))
 	for _, id := range ids {
-		mi := ModelInfo{ID: id, Display: id, Efforts: cnEffortFallback[id].efforts}
+		mi := ModelInfo{ID: id, Display: id, Efforts: cnEffortFallback[id].efforts, DefaultEffort: cnEffortFallback[id].defaultEffort}
 		out = append(out, mi)
 	}
 	return out

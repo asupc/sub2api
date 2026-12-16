@@ -11,6 +11,7 @@ package admin
 
 import (
 	"context"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ type WorkbuddyCreditHandler struct {
 	analytics    *service.WorkbuddyCreditAnalyticsService
 	oauthService *service.WorkbuddyOAuthService
 	accountRepo  service.AccountRepository
+	settings     *service.SettingService
 }
 
 // NewWorkbuddyCreditHandler 构造处理器。
@@ -35,11 +37,13 @@ func NewWorkbuddyCreditHandler(
 	analytics *service.WorkbuddyCreditAnalyticsService,
 	oauthService *service.WorkbuddyOAuthService,
 	accountRepo service.AccountRepository,
+	settings *service.SettingService,
 ) *WorkbuddyCreditHandler {
 	return &WorkbuddyCreditHandler{
 		analytics:    analytics,
 		oauthService: oauthService,
 		accountRepo:  accountRepo,
+		settings:     settings,
 	}
 }
 
@@ -256,4 +260,53 @@ func (h *WorkbuddyCreditHandler) RefreshAllBalances(c *gin.Context) {
 		"failed":    failed,
 		"items":     items,
 	})
+}
+
+func (h *WorkbuddyCreditHandler) Models(c *gin.Context) {
+	models, err := h.oauthService.GetModelCatalog(c.Request.Context(), c.Query("refresh") == "1")
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, models)
+}
+
+func (h *WorkbuddyCreditHandler) ThinkingPolicy(c *gin.Context) {
+	policy, err := h.settings.GetWorkbuddyThinkingPolicy(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, policy)
+}
+
+func (h *WorkbuddyCreditHandler) UpdateThinkingPolicy(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+	var policy service.WorkbuddyThinkingPolicy
+	if err := c.ShouldBindJSON(&policy); err != nil {
+		response.BadRequest(c, "Invalid WorkBuddy thinking policy")
+		return
+	}
+	ctx := c.Request.Context()
+	previous, err := h.settings.GetWorkbuddyThinkingPolicy(ctx)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	var catalogs []service.WorkbuddyModelCatalog
+	for key, effort := range policy.ModelDefaults {
+		if effort != previous.ModelDefaults[key] || effort == "" {
+			catalogs, err = h.oauthService.GetModelCatalog(ctx, false)
+			if err != nil {
+				response.ErrorFrom(c, err)
+				return
+			}
+			break
+		}
+	}
+	if err := h.settings.SaveWorkbuddyThinkingPolicy(ctx, policy, previous, catalogs); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, nil)
 }

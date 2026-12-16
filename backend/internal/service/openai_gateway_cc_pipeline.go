@@ -300,7 +300,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 			return nil, fmt.Errorf("parse workbuddy credentials: %w", credErr)
 		}
 		wbSessionKey = workbuddySessionKey(c)
-		body = prepareWorkbuddyForwardBody(cred, account, body, wbSessionKey)
+		body = s.prepareWorkbuddyGatewayBody(ctx, cred, account, body, wbSessionKey)
 		SetActualOpenAIUpstreamEndpoint(c, workbuddyChatEndpointPath)
 		// W5b：大请求体图片整形（默认关闭，仅 WB2A_SHAPE_MAX_BYTES>0 时启用）。
 		if shapeOpts := workbuddy.ShapeOptionsFromEnv(); shapeOpts.Enabled() {
