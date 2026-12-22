@@ -25,6 +25,7 @@
 - 渠道管理（渠道监控保留，分组定价最小复用 `components/admin/channel/types.ts`）、支付、公告、兑换码、优惠码、订阅管理、模型广场、可用渠道页
 - OAuth 登录（GitHub/Google/LinuxDo/WeChat/DingTalk/OIDC）、TOTP/Passkey/Step-up、代理/IP 管理（ProxiesView、ProxySelector）
 - 语言切换（固定 zh）、KeysView IP 黑白名单、UsersView 订阅列（`include_subscriptions` 保留）、登录/注册仅邮箱密码（`aff_code` 透传保留）
+- 版本徽标 `VersionBadge.vue` 永久移除「立即更新」与更新失败重试入口；保留版本提示、检查更新、更新日志和现有版本回退，后端更新接口不删。
 - `skills/sub2api-admin` CLI 移除 redeem-codes 命令组
 
 ## 同步口径与高冲突面
@@ -231,3 +232,33 @@
   - **改动文件/模块**：后端 `backend/internal/handler/admin/workbuddy_oauth_handler.go`（新增 `POST /admin/workbuddy/accounts/:id/reauthorize`）、`backend/internal/service/workbuddy_oauth_service.go`（`WorkbuddySessionStrikesResetExtra`）、`backend/internal/server/routes/admin.go`；前端 `frontend/src/api/admin/platformOps.ts`（`workbuddyReauthorizeAccount`）、`frontend/src/components/admin/account/WorkBuddyReAuthModal.vue`（新增）、`frontend/src/components/admin/account/AccountActionMenu.vue`（WorkBuddy OAuth 账号显示「重新授权」入口）、`frontend/src/views/admin/AccountsView.vue`、`frontend/src/i18n/locales/zh/admin/accounts.ts`。
   - **测试**：新增 `backend/internal/handler/admin/workbuddy_oauth_handler_test.go`、`frontend/src/components/admin/account/__tests__/WorkBuddyReAuthModal.spec.ts`、`frontend/src/components/admin/account/__tests__/AccountActionMenu.workbuddyReauth.spec.ts`；后端相关单测与前端 `vue-tsc` / vitest 相关套件通过。
   - **合并影响**：`workbuddy_oauth_handler.go` 与前端弹窗/API 为纯二开新增；`AccountActionMenu.vue` 在原有隐藏三平台重授权逻辑旁只对 WorkBuddy OAuth 增加入口；`routes/admin.go` 仅新增一行路由；无迁移、`UPSTREAM-BASE` 与 `VERSION` 不变。
+
+### 同步 v0.2.30（2026-12-19）
+
+- **区间与规模**：`1579f708e87983dfb33cd12550cf3cac48c45cb3` → `27119a9dbf9f4e4599e3908fba59a938aa7ad092`，130 个提交 / 247 个文件（52 新增，无删除）；上游 `main` 含 v0.2.30 发版后的修复，最近 tag 与 VERSION 一致。初次分类：100 未改覆盖、49 新增、66 自动三路合并、20 手动冲突裁决、11 跳过、1 VERSION 延后更新。
+- **同步功能**：Codex `video_read` 内存 MP4 暂存、OAuth/API Key 视频桥接、账号级开关与并发/逐轮计费；粘性绑定失败回滚、成功后刷新 TTL 与绑定账号命中时不强制缓存计费；异步图片任务结果 TTL、终态幂等；SearchApi Web Search；OAuth 吊销即时禁用调度、账号映射与请求头缓存并发安全；大 JSON/WS 性能、DeepSeek temperature、CC 流读间隔超时、上游模型目录及限流修复；用量清理范围预览、设置保存时避免回放旧安全开关、PWA 与 Key 用量动画修复。
+- **新增永久裁剪**：按用户指示移除 `frontend/src/components/common/VersionBadge.vue` 中官方「立即更新」按钮、更新失败重试及 `performUpdate` 调用路径和仅用于在线更新的 zh 文案；保留版本提示、刷新、更新日志、原有回退/重启行为及后端 API。新增 `VersionBadge.spec.ts` 回归覆盖，前端裁剪范围同步记录。
+- **冲突裁决**：`gemini_v1beta_handler.go` 保留显式缓存裁剪并接入粘性回滚；已裁剪的 `gemini_models_endpoints.go` 中无映射账号择源修复移入本地 `SelectAccountForAIStudioEndpoints`，不恢复缓存/分页链路；`gemini_messages_compat_service.go` 保留本地函数布局并引入亚秒重试；`openai_gateway_handler.go` 保留 composite 候选平台和 attempt 策略、CC 平台错误回传，加入视频能力与传输约束；`account_repo.go` 复用二开凭据/状态 CAS 保留 Trae/WorkBuddy 重授权；`account_test_service.go` 保留自定义测试 prompt，吸收官方 API Key 标准探测。两条 CC 流读取保留 Qoder 心跳、WorkBuddy 显式流错误/终态与粘帧拆分，接入上游 idle pump；模型清单保持客户端 900k 上下文上限，显式 effort（含 max）继续透传；保留 models.dev 异步缓存、积分观测、二开账号 UI 与用量筛选折叠。Wire 仅补 `ProvideImageTaskService` 的配置入参，保留已有手工装配。README 三语言取上游赞助商更新，仅涉及文档。
+- **跳过项**：支付标题（router、zh misc 中支付文案、相关新 spec）/英文包三文件；渠道 UI、zh channels 新渠道开关文案及两个对应 spec（渠道管理已裁剪，后端通道策略仍同步）；原已删 `gemini_models_endpoints.go` 及其旧分页测试（有效择源修复已移植）。不恢复代理 UI 与 TOTP/Passkey/Step-up 控件或相关测试；SettingsView 只对现存 session binding 保留变更检测，增加相应回归测试。账号列表测试保留 OAuth 吊销状态立即更新用例，跳过代理对话框相关用例。
+- **测试适配**：`openai_gateway_cc_pipeline_idle_timeout_test.go` 传入二开扫描参数；`openai_models_list_test.go` 保留 900k 上限；`openai_reasoning_effort_policy_test.go` 按显式 max 透传修正新增上游断言；`UsageCleanupDialog.spec.ts` 适配二开无标签的紧凑筛选及折叠行为，清理模式隐藏不支持的 compaction 条件。新增 Gemini 无映射账号选择、版本徽标和设置保存回归覆盖。
+- **依赖与构建链**：Go、pnpm 依赖/lockfile、ent schema 和迁移无上游变更；本机 go1.27.4 自动工具链受 GOSUMDB=off 限制，直接执行已有 go1.27.5 工具链；pnpm 不在 PATH，采用现有 `node_modules/.bin` 验证。前端 dist 已重建，无容器部署。
+- **验证**：前端 vue-tsc --noEmit / vue-tsc -b、全量 vitest（312 文件 / 2622 用例）和 vite build 均通过；后端 go build / go vet 通过，unit 全量首轮 9 个顶层失败，其中新上游 `TestForwardedReasoningEffortFromConfigurationUpdates/legacy_max` 断言与二开规则冲突，已适配并定向通过；其余 8 项与记录基线一致（Gemini thinking 两子例、Antigravity passthroughs、effort normalization、Qoder 两项、scheduler metadata、prompt-audit coverage、Ollama 时间敏感项）。新增/相关 video_read、CC idle、模型清单、Gemini 选择定向测试通过；修正测试断言后未再耗时重跑全量后端套件。支付及 en 路径零变更复核通过。
+
+### 2026-12-19 修复后端存量测试失败（v0.2.30 二开热修）
+
+- **实际缺陷**：`backend/internal/repository/scheduler_cache.go` 调度元数据投影补齐 `base_url`。Seedance 候选能力校验同时要求 `openai_capabilities` 与非空自定义上游地址；此前 Redis 快照裁掉地址，会导致已配置 Seedance 能力的有效账号在选号时被错误排除。`scheduler_metadata_capabilities_unit_test.go` 同时覆盖有效配置通过与缺少地址拒绝，不放宽准入条件。
+- **存量断言适配**：`antigravity_gemini_thinking_variant_test.go`、`upstream_models_antigravity_test.go` 按现行非空映射白名单/空映射直通规则验证，不重新注入默认模型；`openai_compat_model_test.go` 断言后缀 xhigh 不被转换为 max，并覆盖显式 max 透传；`qoder/realms_test.go` 按 CN 回退配置值及公共配置副本验证，不比较指针身份；`qoder/sse_test.go` 验证截断工具回声 fail-closed、无伪成功终态、已发送正文保留，消除旧测试数组越界 panic；`prompt_audit_route_coverage_test.go` 将实际已审核的 `/audio/speech` 与 WorkBuddy/Qoder `/search/messages` 补入审核清单，ASR `/audio/transcriptions` 按无文本生成 prompt 明确分类；`ratelimit_service_ollama_429_test.go` 从已记录的限流代次推导不同的短冷却截止时间，消除 Windows 连续 `time.Now()` 相同导致的误判，保留 CAS 及 stale callback 拒绝断言。
+- **全量复测增补**：此前 Qoder panic 掩盖的 `TestAggregateStreamMalformedEchoSwallowed` 在全量运行中暴露；按现行空工具轮次 fail-closed 策略验证纯畸形回声返回 `empty_tool_turn` 且无成功结果，有正常前缀时只保留正文、不伪造调用。未修改 Qoder 运行时安全策略。
+- **验证**：原 8 项定向测试全部通过；`go test -tags=unit -count=1 ./...` 首轮 64 个含测试包通过、50 个无测试包，唯一失败为上述额外 Qoder 断言；增补后独立重跑 `go test -tags=unit -count=1 ./internal/pkg/qoder` 通过，故 65 个含测试包均已验证通过（增补仅改该包测试，未再全量重复运行）。Ollama 时钟敏感用例重复 100 次通过；`go build ./...`、`go vet ./...`、`git diff --check` 通过。此前历史 composite / Anthropic 失败本轮未复现。当前不存在允许忽略的已知单测失败；同步技能及 CLAUDE 测试基线已更新。
+- **合并影响**：仅补齐调度快照字段及维护测试、安全审核清单，无迁移、无依赖变更。`UPSTREAM-BASE` 与 `backend/cmd/server/VERSION` 保持 v0.2.30 本次上游同步基准不变。
+
+### 同步 v0.2.31–v0.2.32（2026-12-22）
+
+- **区间与规模**：`27119a9db`（v0.2.30）→ `998890b2d`（v0.2.32），99 提交 / 362 文件（+23,037 / −2,087）。逐文件选择性同步：196 直接采用、83 三路自动合并、54 新文件、21 手工裁决或重新生成、7 跳过、1 版本文件；没有合并上游分支。以同步前工作区的 v0.2.30 为基准，保留已有未提交变更。
+- **功能**：接入 Linux Supervisor 蓝绿热重载、旧 worker 排空和 Boot ID 健康检查；VersionBadge 只在现有回退流程中轮询配置的网关。同步 Gemini Interactions、Nano Banana 3 SVG/分层及 8K 图片计费（`253_group_image_price_8k.sql`，保留既有 `253_so_*` / `254_so_*`），以及 Claude Opus/Sonnet 5.6、Bedrock 和国内套餐模型/定价更新。
+- **修复**：同步 Claude Safeguard / OpenAI 安全拒绝的审计与计费隔离、composite 选号错误与渠道模型清单规则、OpenAI SSE 错误和 Codex 请求字段兼容、MiniMax 大陆 M Plan 额度探测、Antigravity Free 日用量入口、用量分页下限与资料/余额刷新竞态。
+- **后端冲突裁决**：`wire.go` / `wire_gen.go` 保留三平台 OAuth/运营任务、每日积分 setter 和 `AccountTestService.Stop()`，补齐模型清单窄接口 Wire provider；保留人工接线，不用生成结果覆盖。`gateway.go` 和审计覆盖测试仅新增 Interactions，不复活显式缓存。OpenAI handler/CC 流保留二开平台错误、使用量回传和逐帧处理，接入上游确定性错误与安全事件。CC 字节与行两个 watchdog 均按上游读间隔超时处理，避免相同计时先后影响收流或断言。`usage_handler.go` 保留 WorkBuddy 积分补充并输出 `total_is_lower_bound`；账号探测保留未完成响应的已有行为，兼容终态文本并拒绝空成功；保留 Kimi 自定义账号判断、粗时钟下的模型目录和 Ollama CAS 测试隔离。
+- **前端冲突裁决与跳过**：保留分页的紧凑样式和跳页控件，补上「至少」标志；保留邮箱登录及无 OAuth/TOTP UI 的 auth store，只合入会话代次与并发响应保护。跳过 3 个 `en` 语言文件、支付 `PlanEditDialog` 测试、已裁剪的 `api/subscriptions.ts`（`MISSING_IN_SO`）及侧栏已删除渠道入口逻辑和对应测试，现有渠道监控继续保留。分页测试收敛为 zh，重载测试走版本回退而不是「立即更新」；Gemini Interactions 测试改用独立夹具，Codex OAuth 探测测试补齐可见文本。
+- **依赖与生成**：Go 1.27.5，Ent schema/代码已重新生成；Wire 可生成并复核了输出差异，保留手工接线。`go mod tidy` 未升级依赖版本；pnpm 9.15.9 同步 `package.json` 和 workspace 的 `parse5 >=8.1.1` 覆盖，锁文件通过冻结安装。
+- **验证**：Go `build ./...`、`vet ./...` 与单元测试通过（Windows 65 个其它包，`internal/service` 的 10,015 个顶层用例分 32 组全量执行）。前端 `typecheck`、冻结安装后的 `test:run`（314 文件 / 2,645 用例）和 `build` 通过；Linux 容器中的蓝绿重载用例 11/11 通过。`git diff --check` 通过；上游精确 tag、`VERSION` 与 `resolve-version.sh` 均为 0.2.32。
+- **合并影响**：未修改支付或英文语言包；未恢复已裁掉的显式缓存、渠道入口或「立即更新」。未执行数据库集成测试、生产迁移或部署。
