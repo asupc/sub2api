@@ -3,6 +3,7 @@
 package qoder
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -50,8 +51,12 @@ func TestRealmConfigsGolden(t *testing.T) {
 }
 
 func TestRealmFallbacks(t *testing.T) {
-	if Realm("unknown") != RealmConfigs["cn"] {
-		t.Fatal("unknown realm must fall back to cn")
+	if got, want := Realm("unknown"), Realm("cn"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unknown realm must use the CN configuration: got %+v, want %+v", got, want)
+	}
+	public, err := RealmConfigFor("unknown", "public")
+	if err != nil || !reflect.DeepEqual(public, RealmConfigs["cn"]) || public == RealmConfigs["cn"] {
+		t.Fatalf("explicit public fallback must return a copy of CN config: %+v, err=%v", public, err)
 	}
 	if !ValidRealm("intl") || ValidRealm("us") {
 		t.Fatal("ValidRealm")

@@ -36,6 +36,10 @@ func TestNormalizeInboundEndpoint(t *testing.T) {
 		{"/v1/images/tasks/imgtask_123", EndpointImageTasks},
 		{"/v1/videos/generations", EndpointVideosGenerations},
 		{"/v1/videos/req_123", EndpointVideos},
+		{"/v1/files", EndpointFiles},
+		{"/v1/files/file-aabbccddeeff001122334455", EndpointFiles},
+		{"/files", EndpointFiles},
+		{"/files/file-aabbccddeeff001122334455", EndpointFiles},
 		{"/v1beta/models", EndpointGeminiModels},
 
 		// Prefixed paths (antigravity, openai) — root Responses.
@@ -106,6 +110,7 @@ func TestDeriveUpstreamEndpoint(t *testing.T) {
 		// OpenAI — root Responses.
 		{"openai responses root", EndpointResponses, "/v1/responses", service.PlatformOpenAI, EndpointResponses},
 		{"openai responses input tokens", EndpointResponsesInputTokens, "/v1/responses/input_tokens", service.PlatformOpenAI, EndpointResponsesInputTokens},
+		{"openai files staging", EndpointFiles, "/v1/files/file-123", service.PlatformOpenAI, EndpointFiles},
 
 		// OpenAI — compact, raw path carries the derivable "/compact"
 		// (or nested) suffix, which must be preserved on the upstream

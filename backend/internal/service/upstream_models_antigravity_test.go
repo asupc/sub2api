@@ -61,7 +61,7 @@ func TestFetchUpstreamSupportedModelsAntigravityUsesGenerationEndpoint(t *testin
 	}{
 		{name: "Ultra daily", plan: "Ultra", model: "gemini-3.8-flash-high"},
 		{name: "Pro daily", plan: "Pro", model: "gemini-3.8-flash-high"},
-		{name: "Free production", plan: "Free", model: "gemini-3.7-flash-high"},
+		{name: "Free daily", plan: "Free", model: "gemini-3.8-flash-high"},
 		{name: "explicit production", plan: "Ultra", mode: "prod", model: "gemini-3.7-flash-high"},
 		{name: "explicit daily", plan: "Free", mode: "daily", model: "gemini-3.8-flash-high"},
 	} {
@@ -233,13 +233,14 @@ func TestConfiguredUpstreamModelsForCapabilitySyncSkipsInjectedAntigravityPassth
 			"custom-alias":          "gemini-3.6-flash-low",
 		}},
 	}
-	// 运行时补齐的默认透传仍可调用（存量账号兼容）。
-	require.True(t, account.IsModelSupported("gemini-3.7-flash-medium"))
+	// Explicit mappings are the complete whitelist; omitted variants must not reappear.
+	require.False(t, account.IsModelSupported("gemini-3.7-flash-medium"))
+	require.True(t, account.IsModelSupported("gemini-3.8-flash-high"))
+	require.ElementsMatch(t, []string{"gemini-3.8-flash-high", "gemini-3.8-flash-tiered", "gemini-3.6-flash-low"}, configuredUpstreamModelsForCapabilitySync(account))
 
-	got := configuredUpstreamModelsForCapabilitySync(account)
-	require.ElementsMatch(t, []string{"gemini-3.8-flash-high", "gemini-3.8-flash-tiered", "gemini-3.6-flash-low"}, got)
-
-	// 空映射走默认目录，其中的同名条目不是运行时补齐。
+	// An empty mapping is direct mode. It allows upstream models but contributes
+	// no configured IDs: capability sync must rely on the live upstream catalog.
 	empty := &Account{Platform: PlatformAntigravity, Credentials: map[string]any{}}
-	require.Contains(t, configuredUpstreamModelsForCapabilitySync(empty), "gemini-3.8-flash-low")
+	require.True(t, empty.IsModelSupported("gemini-3.8-flash-low"))
+	require.Empty(t, configuredUpstreamModelsForCapabilitySync(empty))
 }

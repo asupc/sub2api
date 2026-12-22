@@ -100,7 +100,7 @@ func TestApplyOpenAICompatModelNormalization(t *testing.T) {
 
 		require.Equal(t, "gpt-5.4", req.Model)
 		require.NotNil(t, req.OutputConfig)
-		require.Equal(t, "max", req.OutputConfig.Effort)
+		require.Equal(t, "xhigh", req.OutputConfig.Effort)
 	})
 
 	t.Run("explicit output config wins over model suffix", func(t *testing.T) {
@@ -114,6 +114,16 @@ func TestApplyOpenAICompatModelNormalization(t *testing.T) {
 		require.Equal(t, "gpt-5.4", req.Model)
 		require.NotNil(t, req.OutputConfig)
 		require.Equal(t, "low", req.OutputConfig.Effort)
+	})
+
+	t.Run("explicit max is not rewritten to xhigh", func(t *testing.T) {
+		req := &apicompat.AnthropicRequest{
+			Model:        "gpt-5.4-xhigh",
+			OutputConfig: &apicompat.AnthropicOutputConfig{Effort: "max"},
+		}
+		applyOpenAICompatModelNormalization(req)
+		require.Equal(t, "gpt-5.4", req.Model)
+		require.Equal(t, "max", req.OutputConfig.Effort)
 	})
 
 	t.Run("non openai model is untouched", func(t *testing.T) {

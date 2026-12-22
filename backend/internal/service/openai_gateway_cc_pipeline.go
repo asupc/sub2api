@@ -121,6 +121,12 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 	upstreamMsg string,
 	upstreamModel string,
 ) *UpstreamFailoverError {
+	if hit, _, _ := detectOpenAICyberPolicy(respBody); hit {
+		return nil
+	}
+	if isClaudeSafeguardForAccount(account, resp.StatusCode, respBody, upstreamModel) {
+		return nil
+	}
 	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
 	tempUnscheduled := false
 	if c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !IsResponseCommitted(c) && s.rateLimitService != nil {
@@ -263,6 +269,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// 字段，上游 400 "The `reasoning_content` in the thinking mode must be
 	// passed back to the API"。在共用出站点补空格占位，真实明文不覆盖。
 	body = ensureDeepSeekChatReasoningPlaceholders(account, body)
+	// 百炼对 temperature ≥ 2 回 400 "'temperature' must be Float"（越界，文案
+	// 误导）；DeepSeek 系上游出站前钳进 [0, 1.99]。
+	body = clampDeepSeekChatTemperature(account, body)
 	// AI Studio rejects replayed tool calls without a Gemini thought signature.
 	body = ensureGeminiChatThoughtSignatures(account, body)
 	// Ollama Cloud 请求期定价预检（raw CC 出站）：未定价模型在任何上游 I/O 之前
@@ -484,6 +493,7 @@ type ccStreamScanState struct {
 	FirstTokenMs *int
 	// Terminal tracks the same terminal signals as raw Chat Completions.
 	Terminal openAIRawStreamTerminalState
+	SawDone  bool
 	// Err 为 scanner 读错误（客户端 context 取消不属于此类，会原样带出）。
 	// 非 nil 时调用方必须跳过 finalize 并返回 usage-incomplete 错误，避免
 	// 把上游截断伪装成正常收尾。
@@ -510,26 +520,27 @@ func (s *OpenAIGatewayService) scanCCStream(
 	var st ccStreamScanState
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
+	// handleLine 处理一行上游 SSE；返回 true 表示读到 [DONE] 哨兵，停止读取。
+	handleLine := func(line string) bool {
 		if writeHeartbeat != nil && line == ": ping" {
 			writeHeartbeat(line)
-			continue
+			return false
 		}
 		// Ollama Cloud DeepSeek 出站：在解析成 chunk 之前把 reasoning/thinking 归一化
 		// 成 reasoning_content，让协议转换器看到与官方 DeepSeek 完全一致的形态。
 		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
 		payload, ok := extractOpenAISSEDataLine(line)
 		if !ok {
-			continue
+			return false
 		}
 		payload = strings.TrimSpace(payload)
 		if payload == "" {
-			continue
+			return false
 		}
 		if payload == "[DONE]" {
 			st.Terminal.ObserveDataLine(payload)
-			break
+			st.SawDone = true
+			return true
 		}
 		// 观察上游 CC chunk 回显的 model / service_tier（计费以回显为准）。
 		// CC chunk 无 type 字段，按 untyped payload 观察（上游约束：只有终止
@@ -537,6 +548,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 		if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
 			observer.ObserveOpenAI([]byte(payload), "")
 		}
+		MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
 
 		if u := extractCCStreamUsage(payload); u != nil {
 			st.Usage = *u
@@ -556,7 +568,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			if workbuddyStream {
 				if explicitErr := workbuddyCCStreamError(part); explicitErr != nil {
 					st.Err = explicitErr
-					return st
+					return true
 				}
 			}
 			var chunk apicompat.ChatCompletionsChunk
@@ -581,16 +593,56 @@ func (s *OpenAIGatewayService) scanCCStream(
 			}
 			emit(&chunk)
 		}
+		return false
 	}
 
-	if err := scanner.Err(); err != nil {
+	// 读间隔上限：上游返回 200 后挂住 SSE（不发数据也不断连）时结束读取，
+	// 与原生 Responses / Chat 流路径共用 gateway.stream_data_interval_timeout。
+	streamInterval := anthropicNativeStreamInterval(s.cfg)
+	if streamInterval <= 0 {
+		for scanner.Scan() {
+			if handleLine(scanner.Text()) {
+				break
+			}
+		}
+		if st.Err == nil {
+			st.Err = scanner.Err()
+		}
+	} else {
+		pump := newAnthropicNativeLinePump(scanner, streamInterval, s.cfg)
+		defer pump.stop()
+		for {
+			line, rerr := pump.next()
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					st.Err = rerr
+				}
+				break
+			}
+			if handleLine(line) {
+				break
+			}
+		}
+	}
+
+	if isCCStreamIdleError(st.Err) {
+		// 关闭上游连接，解除泵 goroutine 阻塞的读并归还连接池位。
+		_ = resp.Body.Close()
+		logger.L().Warn(logPrefix+": data interval timeout",
+			zap.String("request_id", requestID),
+			zap.String("model", upstreamModel),
+			zap.Duration("interval", streamInterval),
+		)
+		if s.rateLimitService != nil && c.Request != nil {
+			s.rateLimitService.HandleStreamTimeout(c.Request.Context(), account, upstreamModel)
+		}
+	} else if err := st.Err; err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn(logPrefix+": stream read error",
 				zap.Error(err),
 				zap.String("request_id", requestID),
 			)
 		}
-		st.Err = err
 	}
 	return st
 }
@@ -698,6 +750,7 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
 		observer.ObserveOpenAI(respBody, "")
 	}
+	MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, respBody, resp.Header.Get("x-request-id"))
 
 	usage := OpenAIUsage{}
 	if parsed, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -397,7 +398,15 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		flushPending = false
 	}
-	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient})
+	// 读间隔上限：上游返回 200 后挂住 SSE（不发数据也不断连）时结束读取。
+	// 启用时由行泵 goroutine 读上游，flush 改在本 goroutine 的读循环里做，
+	// 不能再挂在上游 Read 上（否则与写客户端并发）。
+	streamInterval := anthropicNativeStreamInterval(s.cfg)
+	var upstreamBody io.Reader = &flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient}
+	if streamInterval > 0 {
+		upstreamBody = resp.Body
+	}
+	scanner := s.newUpstreamSSEScanner(upstreamBody)
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
@@ -434,11 +443,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
-scanStream:
-	for scanner.Scan() {
-		// 上游粘帧时一个 data 行可能塞了多个 JSON 对象（panel afb5f22 / #197）：
-		// 拆成独立事件逐条处理，usage/终止观测与写出都按拆后的行走。
-		for _, line := range expandSSEDataLine(scanner.Text()) {
+	handleLine := func(rawLine string) bool {
+		for _, line := range expandSSEDataLine(rawLine) {
 			if qoderHeartbeatSeparator {
 				qoderHeartbeatSeparator = false
 				if line == "" {
@@ -465,12 +471,13 @@ scanStream:
 						if u := extractCCStreamUsage(trimmedPayload); u != nil {
 							usage = *u
 						}
-						break scanStream
+						return true
 					}
 				}
 				terminal.ObserveDataLine(trimmedPayload)
 				if trimmedPayload != "[DONE]" {
 					observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
+					MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
 					usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
 					if u := extractCCStreamUsage(payload); u != nil {
 						usage = *u
@@ -492,8 +499,56 @@ scanStream:
 			// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
 			flushPending = true
 		}
+		return false
+	}
+
+	var scanErr error
+	if streamInterval <= 0 {
+		for scanner.Scan() {
+			if handleLine(scanner.Text()) {
+				break
+			}
+		}
+		scanErr = scanner.Err()
+	} else {
+		pump := newAnthropicNativeLinePump(scanner, streamInterval, s.cfg)
+		defer pump.stop()
+		for {
+			line, rerr := pump.next()
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					scanErr = rerr
+				}
+				break
+			}
+			if handleLine(line) {
+				break
+			}
+			// 已到达的行处理完、即将等待上游时统一 flush，语义同 flushBeforeUpstreamRead。
+			if len(pump.events) == 0 {
+				flushToClient()
+			}
+		}
 	}
 	flushToClient()
+
+	if isCCStreamIdleError(scanErr) {
+		// 关闭上游连接，解除泵 goroutine 阻塞的读并归还连接池位。
+		_ = resp.Body.Close()
+		if terminal.Terminated() {
+			// 终止信号已到、只是上游未关连接：按正常收流处理。
+			scanErr = nil
+		} else if !clientDisconnected {
+			logger.L().Warn("openai chat_completions raw: data interval timeout",
+				zap.String("request_id", requestID),
+				zap.String("model", originalModel),
+				zap.Duration("interval", streamInterval),
+			)
+			if s.rateLimitService != nil && c.Request != nil {
+				s.rateLimitService.HandleStreamTimeout(c.Request.Context(), account, originalModel)
+			}
+		}
+	}
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
@@ -514,7 +569,6 @@ scanStream:
 		}
 	}
 
-	scanErr := scanner.Err()
 	selected := workbuddyStreamErr
 	if selected != nil || errors.As(scanErr, &selected) {
 		result := resultWithUsage()
@@ -522,7 +576,8 @@ scanStream:
 		result.ClientDisconnect = clientDisconnected
 		return result, markCCPlatformError(c, selected)
 	}
-	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
+	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) &&
+		!isCCStreamIdleError(scanErr) {
 		logger.L().Warn("openai chat_completions raw: stream read error",
 			zap.Error(scanErr),
 			zap.String("request_id", requestID),
@@ -649,6 +704,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
+	MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, respBody, requestID)
 
 	var usage OpenAIUsage
 	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {

@@ -333,6 +333,12 @@ func TestProtocolRulesWithProtocolSets(t *testing.T) {
 	}
 }
 
+func clearTestModelProtocolCatalogEntry(key string) {
+	upstreamModelProtocols.mu.Lock()
+	defer upstreamModelProtocols.mu.Unlock()
+	delete(upstreamModelProtocols.entries, key)
+}
+
 // 经真实入口验证：目录声明模型支持入站协议时原样直通，不做协议转换。
 func TestCommandCodeGatewayPassesThroughCatalogProtocols(t *testing.T) {
 	type observation struct {
@@ -350,6 +356,9 @@ func TestCommandCodeGatewayPassesThroughCatalogProtocols(t *testing.T) {
 		}
 		url := buildOpenAIModelsURL(base + "/provider/v1")
 		key := modelProtocolCatalogKey(account, url)
+		// A failed refresh preserves stale models. Isolate each forward even if
+		// the clock has not advanced since the previous successful lookup.
+		defer clearTestModelProtocolCatalogEntry(key)
 		if catalog != nil {
 			upstreamModelProtocols.store(key, catalog, nil, time.Now())
 		} else {
@@ -395,6 +404,8 @@ func TestCommandCodeGatewayFetchesModelCatalog(t *testing.T) {
 	base := fmt.Sprintf("http://cc-fetch-%d.example/provider/v1", uniqueTestSuffix())
 	newAccount := func(id int64) *Account {
 		account := commandCodeTestAccount(id)
+		key := modelProtocolCatalogKey(account, buildOpenAIModelsURL(base))
+		t.Cleanup(func() { clearTestModelProtocolCatalogEntry(key) })
 		account.Credentials["api_base_urls"] = map[string]any{
 			APIProtocolChatCompletions: base,
 			APIProtocolResponses:       base,

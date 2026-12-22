@@ -250,7 +250,9 @@ func (h *UsageHandler) List(c *gin.Context) {
 		}
 	}
 
-	response.Paginated(c, respItems, result.Total, page, pageSize)
+	data := response.NewPaginatedData(respItems, result.Total, page, pageSize)
+	data.TotalIsLowerBound = result.TotalIsLowerBound
+	response.Success(c, data)
 }
 
 // Stats handles getting usage statistics with filters

@@ -401,28 +401,37 @@ func TestLeakedPartialDroppable(t *testing.T) {
 func TestRecoverTruncatedEchoSwallowed(t *testing.T) {
 	names := map[string]bool{"terminal": true}
 	trunc := LeakMarker + "\n" + leakCalls27[:40]
-	// 码点语义切片（Python 测试按字符切，Go 字节切片会切断多字节字符）
-	src := FramesOf(
-		rawFrame(t, map[string]any{"content": pySlice(trunc, 0, 12)}, nil, nil),
-		rawFrame(t, map[string]any{"content": pySlice(trunc, 12, pyLen(trunc))}, nil, nil),
-		rawFrame(t, map[string]any{"content": ""}, "stop", nil),
-	)
-	frames, _ := collectFrames(t, RecoverLeakedToolCalls(src, names))
-	parsed := parseFrames(t, frames)
-	var content string
-	for _, p := range parsed {
-		if c, ok := p.delta["content"].(string); ok {
-			content += c
-		}
-	}
-	if content != "" {
-		t.Fatalf("truncated echo must be swallowed, got %q", content)
-	}
-	if strings.Contains(string(mustJSON(t, frames)), LeakMarker) {
-		t.Fatal("marker must never leak to the client")
-	}
-	if parsed[len(parsed)-1].fin != "stop" {
-		t.Fatalf("finish must stay stop: %v", parsed[len(parsed)-1].fin)
+	for _, prefix := range []string{"", "Preparing the command."} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			var input [][]byte
+			if prefix != "" {
+				input = append(input, rawFrame(t, map[string]any{"content": prefix}, nil, nil))
+			}
+			input = append(input,
+				rawFrame(t, map[string]any{"content": pySlice(trunc, 0, 12)}, nil, nil),
+				rawFrame(t, map[string]any{"content": pySlice(trunc, 12, pyLen(trunc))}, nil, nil),
+				rawFrame(t, map[string]any{"content": ""}, "stop", nil),
+			)
+			frames, err := collectFrames(t, RecoverLeakedToolCalls(FramesOf(input...), names))
+			if err == nil || !strings.Contains(err.Error(), "dropped truncated leaked tool-call echo") {
+				t.Fatalf("truncated tool-call echo must fail the turn closed, got %v", err)
+			}
+			var content string
+			for _, p := range parseFrames(t, frames) {
+				if c, ok := p.delta["content"].(string); ok {
+					content += c
+				}
+				if p.fin != nil {
+					t.Fatalf("must not emit a successful finish frame: %v", p.fin)
+				}
+			}
+			if content != prefix {
+				t.Fatalf("preserve prior prose without leaking truncated echo: got %q, want %q", content, prefix)
+			}
+			if strings.Contains(string(mustJSON(t, frames)), LeakMarker) {
+				t.Fatal("marker must never leak to the client")
+			}
+		})
 	}
 }
 
@@ -632,27 +641,38 @@ func TestRecoverMalformedEchoSwallowedAtFinish(t *testing.T) {
 	}
 }
 
-// 非流式聚合：畸形回声吞掉，正文清空且不产生 tool_calls。
+// Aggregate mode swallows malformed echoes, but rejects an otherwise empty turn.
 func TestAggregateStreamMalformedEchoSwallowed(t *testing.T) {
 	half := pyLen(leakMalformed) / 2
-	inner1 := map[string]any{"id": "c-mal", "model": "m", "created": 1,
-		"choices": []any{map[string]any{"delta": map[string]any{"content": pySlice(leakMalformed, 0, half)}}}}
-	inner2 := map[string]any{"choices": []any{map[string]any{
-		"delta": map[string]any{"content": pySlice(leakMalformed, half, pyLen(leakMalformed))}, "finish_reason": nil}}}
-	inner3 := map[string]any{"choices": []any{map[string]any{
-		"delta": map[string]any{}, "finish_reason": "stop"}}}
-	input := strings.Join([]string{
-		string(envFrame(t, inner1)), string(envFrame(t, inner2)), string(envFrame(t, inner3)),
-	}, "")
-	agg, err := AggregateStream(strings.NewReader(input), "m", nil, map[string]bool{"Bash": true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if agg.Message.Content != "" {
-		t.Fatalf("content must be cleared: %q", agg.Message.Content)
-	}
-	if len(agg.Message.ToolCalls) != 0 {
-		t.Fatalf("malformed echo must not reconstruct calls: %+v", agg.Message.ToolCalls)
+	for _, prefix := range []string{"", "Preparing the command.\n"} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			inner1 := map[string]any{"id": "c-mal", "model": "m", "created": 1,
+				"choices": []any{map[string]any{"delta": map[string]any{"content": prefix + pySlice(leakMalformed, 0, half)}}}}
+			inner2 := map[string]any{"choices": []any{map[string]any{
+				"delta": map[string]any{"content": pySlice(leakMalformed, half, pyLen(leakMalformed))}, "finish_reason": nil}}}
+			inner3 := map[string]any{"choices": []any{map[string]any{
+				"delta": map[string]any{}, "finish_reason": "stop"}}}
+			input := strings.Join([]string{
+				string(envFrame(t, inner1)), string(envFrame(t, inner2)), string(envFrame(t, inner3)),
+			}, "")
+			agg, err := AggregateStream(strings.NewReader(input), "m", nil, map[string]bool{"Bash": true})
+			if prefix == "" {
+				// A swallowed malformed echo is not a successful empty answer.
+				if err == nil || !strings.Contains(err.Error(), "empty_tool_turn") || agg != nil {
+					t.Fatalf("empty turn must fail closed, got %+v, err=%v", agg, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if agg.Message.Content != prefix {
+				t.Fatalf("only prior prose must survive: got %q, want %q", agg.Message.Content, prefix)
+			}
+			if len(agg.Message.ToolCalls) != 0 || agg.FinishReason != "stop" {
+				t.Fatalf("malformed echo must not reconstruct calls: %+v", agg)
+			}
+		})
 	}
 }
 

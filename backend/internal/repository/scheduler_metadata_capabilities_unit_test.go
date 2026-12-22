@@ -30,6 +30,11 @@ func TestSchedulerMetadataKeepsOpenAICapabilities(t *testing.T) {
 	require.Equal(t, []string{"seedance"}, projected.Credentials["openai_capabilities"])
 	require.Equal(t, "https://relay.example.com/api/v3", projected.Credentials["base_url"])
 	require.True(t, projected.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilitySeedance))
+
+	// The projection must not fabricate a relay endpoint for a misconfigured account.
+	delete(account.Credentials, "base_url")
+	withoutEndpoint := buildSchedulerMetadataAccount(account)
+	require.False(t, withoutEndpoint.SupportsOpenAIEndpointCapability(service.OpenAIEndpointCapabilitySeedance))
 }
 
 func TestSchedulerMetadataDropsUnlistedCredentials(t *testing.T) {

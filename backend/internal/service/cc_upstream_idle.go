@@ -27,6 +27,11 @@ import (
 // errCCUpstreamStreamIdle 上游流 idle 超时（读循环据此与普通断流区分）。
 var errCCUpstreamStreamIdle = errors.New("upstream stream idle timeout")
 
+// The byte watchdog and the line reader can expire on the same interval.
+func isCCStreamIdleError(err error) bool {
+	return errors.Is(err, errCCUpstreamStreamIdle) || errors.Is(err, errAnthropicNativeStreamIdle)
+}
+
 // workbuddyStreamIdleDefault workbuddy 上游字节 idle 缺省值（panel ab1ded7）。
 const workbuddyStreamIdleDefault = 60 * time.Second
 
