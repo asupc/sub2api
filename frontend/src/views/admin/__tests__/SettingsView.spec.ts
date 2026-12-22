@@ -4,6 +4,7 @@ import { flushPromises, mount } from "@vue/test-utils";
 
 import zhCommon from "@/i18n/locales/zh/common";
 import zhSettings from "@/i18n/locales/zh/admin/settings";
+import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
 import SettingsView from "../SettingsView.vue";
 
 const {
@@ -492,6 +493,7 @@ function mountView() {
     global: {
       stubs: {
         AppLayout: AppLayoutStub,
+        AdminAccessKeysSettings: true,
         Select: SelectStub,
         Toggle: ToggleStub,
         Icon: true,
@@ -677,6 +679,27 @@ describe("admin SettingsView settings form", () => {
     expect(updateSettings).toHaveBeenCalledWith(
       expect.objectContaining({ compact_home_enabled: true }),
     );
+  });
+
+  it("does not replay a stale session binding switch when saving another tab", async () => {
+    getSettings.mockResolvedValue({ ...baseSettingsResponse, session_binding_enabled: false });
+    const wrapper = mountView();
+    await flushPromises();
+    updateSettings.mockImplementation(async (payload) => ({
+      ...baseSettingsResponse, session_binding_enabled: true, ...payload,
+    }));
+    await wrapper.get('[data-testid="compact-home-toggle"]').setValue(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.calls[0][0]).not.toHaveProperty("session_binding_enabled");
+    await openSecurityTab(wrapper);
+    const binding = wrapper.get<HTMLInputElement>('[data-testid="session-binding-toggle"]');
+    expect(binding.element.checked).toBe(true);
+    await binding.setValue(false);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.calls[1][0].session_binding_enabled).toBe(false);
+    wrapper.unmount();
   });
 
   it("renders panel rate limit card and saves settings", async () => {

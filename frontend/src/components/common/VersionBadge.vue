@@ -114,43 +114,8 @@
                 </p>
               </div>
 
-              <!-- Priority 1: Update error (must check before hasUpdate) -->
-              <div v-if="updateError" class="space-y-2">
-                <div
-                  class="flex items-center gap-3 rounded-lg border border-red-200 bg-red-50 p-3 dark:border-red-800/50 dark:bg-red-900/20"
-                >
-                  <div
-                    class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-red-100 dark:bg-red-900/50"
-                  >
-                    <Icon
-                      name="x"
-                      size="sm"
-                      :stroke-width="2"
-                      class="text-red-600 dark:text-red-400"
-                    />
-                  </div>
-                  <div class="min-w-0 flex-1">
-                    <p class="text-sm font-medium text-red-700 dark:text-red-300">
-                      {{ t('version.updateFailed') }}
-                    </p>
-                    <p class="truncate text-xs text-red-600/70 dark:text-red-400/70">
-                      {{ updateError }}
-                    </p>
-                  </div>
-                </div>
-
-                <!-- Retry button -->
-                <button
-                  @click="handleUpdate"
-                  :disabled="updating"
-                  class="flex w-full items-center justify-center gap-2 rounded-lg bg-red-500 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-red-600 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {{ t('version.retry') }}
-                </button>
-              </div>
-
-              <!-- Priority 2: Update success - need restart -->
-              <div v-else-if="updateSuccess && needRestart" class="space-y-2">
+              <!-- Priority 2: Rollback success - need restart -->
+              <div v-if="rollbackSuccess && needRestart" class="space-y-2">
                 <div
                   class="flex items-center gap-3 rounded-lg border border-green-200 bg-green-50 p-3 dark:border-green-800/50 dark:bg-green-900/20"
                 >
@@ -169,11 +134,7 @@
                   </div>
                   <div class="min-w-0 flex-1">
                     <p class="text-sm font-medium text-green-700 dark:text-green-300">
-                      {{
-                        successKind === 'rollback'
-                          ? t('version.rollbackComplete')
-                          : t('version.updateComplete')
-                      }}
+                      {{ t('version.rollbackComplete') }}
                     </p>
                     <p class="text-xs text-green-600/70 dark:text-green-400/70">
                       {{ t('version.restartRequired') }}
@@ -291,7 +252,7 @@
                 </div>
               </div>
 
-              <!-- Priority 4: Update available for release build - show update button -->
+              <!-- Priority 4: Update available for release build - informational only -->
               <div v-else-if="hasUpdate && isReleaseBuild" class="space-y-2">
                 <!-- Update info card -->
                 <div
@@ -316,31 +277,6 @@
                     </p>
                   </div>
                 </div>
-
-                <!-- Update button -->
-                <button
-                  @click="handleUpdate"
-                  :disabled="updating"
-                  class="flex w-full items-center justify-center gap-2 rounded-lg bg-primary-500 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-600 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <svg v-if="updating" class="h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24">
-                    <circle
-                      class="opacity-25"
-                      cx="12"
-                      cy="12"
-                      r="10"
-                      stroke="currentColor"
-                      stroke-width="4"
-                    ></circle>
-                    <path
-                      class="opacity-75"
-                      fill="currentColor"
-                      d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                    ></path>
-                  </svg>
-                  <Icon v-else name="download" size="sm" :stroke-width="2" />
-                  {{ updating ? t('version.updating') : t('version.updateNow') }}
-                </button>
 
                 <!-- View release link -->
                 <a
@@ -641,8 +577,8 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore, useAppStore } from '@/stores'
+import { buildGatewayUrl } from '@/api/url'
 import {
-  performUpdate,
   restartService,
   getRollbackVersions,
   rollback as rollbackAPI,
@@ -677,15 +613,11 @@ const hasUpdate = computed(() => appStore.hasUpdate)
 const releaseInfo = computed(() => appStore.releaseInfo)
 const buildType = computed(() => appStore.buildType)
 
-// Update process states (local to this component)
-const updating = ref(false)
+// Rollback restart states (local to this component)
 const restarting = ref(false)
 const needRestart = ref(false)
-const updateError = ref('')
-const updateSuccess = ref(false)
+const rollbackSuccess = ref(false)
 const restartCountdown = ref(0)
-// Distinguishes the success + restart panel between update and rollback flows
-const successKind = ref<'update' | 'rollback'>('update')
 
 // Rollback states
 const rollbackPanelOpen = ref(false)
@@ -742,35 +674,12 @@ function closeDropdown() {
 async function refreshVersion(force = true) {
   if (!isAdmin.value) return
 
-  // Reset update states when refreshing
-  updateError.value = ''
-  updateSuccess.value = false
+  // Reset rollback states when refreshing
+  rollbackSuccess.value = false
   needRestart.value = false
   resetRollbackState()
 
   await appStore.fetchVersion(force)
-}
-
-async function handleUpdate() {
-  if (updating.value) return
-
-  updating.value = true
-  updateError.value = ''
-  updateSuccess.value = false
-
-  try {
-    const result = await performUpdate()
-    successKind.value = 'update'
-    updateSuccess.value = true
-    needRestart.value = result.need_restart
-    // Clear version cache to reflect update completed
-    appStore.clearVersionCache()
-  } catch (error: unknown) {
-    const err = error as { response?: { data?: { message?: string } }; message?: string }
-    updateError.value = err.response?.data?.message || err.message || t('version.updateFailed')
-  } finally {
-    updating.value = false
-  }
 }
 
 function resetRollbackState() {
@@ -834,8 +743,7 @@ async function handleRollback() {
 
   try {
     const result = await rollbackAPI(selectedRollbackVersion.value)
-    successKind.value = 'rollback'
-    updateSuccess.value = true
+    rollbackSuccess.value = true
     needRestart.value = result.need_restart
     rollbackPanelOpen.value = false
     // Clear version cache so the next check reflects the rolled-back version
@@ -848,57 +756,81 @@ async function handleRollback() {
   }
 }
 
+let stopRestartPolling: (() => void) | undefined
+
 async function handleRestart() {
   if (restarting.value) return
 
   restarting.value = true
   restartCountdown.value = 8
+  let previousBootId: string | undefined
 
   try {
-    await restartService()
-    // Service will restart, page will reload automatically or show disconnected
-  } catch (error) {
-    // Expected - connection will be lost during restart
+    const res = await restartService()
+    previousBootId = res?.boot_id
+  } catch {
+    // Expected if unsupervised process exits immediately
     console.log('Service restarting...')
   }
 
-  // Start countdown
-  const countdownInterval = setInterval(() => {
-    restartCountdown.value--
-    if (restartCountdown.value <= 0) {
-      clearInterval(countdownInterval)
-      // Try to check if service is back before reload
-      checkServiceAndReload()
-    }
+  // The component may have unmounted while the restart request was in flight.
+  if (!restarting.value) return
+
+  // The retiring worker can still serve /health during a rolling restart.
+  // Older servers have no boot ID, so keep their initial 8 second delay.
+  const initialDelay = previousBootId ? 600 : 8000
+  const interval = previousBootId ? 500 : 1000
+  const healthUrl = buildGatewayUrl('/health')
+  const countdown = setInterval(() => {
+    restartCountdown.value = Math.max(previousBootId ? 1 : 0, restartCountdown.value - 1)
   }, 1000)
-}
+  let nextProbe: ReturnType<typeof setTimeout>
+  let probe: AbortController | undefined
 
-async function checkServiceAndReload() {
-  const maxRetries = 5
-  const retryDelay = 1000
+  function reload() {
+    if (!restarting.value) return
+    stopRestartPolling?.()
+    restartCountdown.value = 0
+    window.location.reload()
+  }
 
-  for (let i = 0; i < maxRetries; i++) {
+  // Preserve the fallback reload even when a reverse proxy stalls a probe.
+  const deadline = setTimeout(reload, initialDelay + (previousBootId ? 30000 : 10000))
+  stopRestartPolling = () => {
+    restarting.value = false
+    clearInterval(countdown)
+    clearTimeout(nextProbe)
+    clearTimeout(deadline)
+    probe?.abort()
+    stopRestartPolling = undefined
+  }
+
+  async function poll() {
+    const controller = new AbortController()
+    probe = controller
+    const timeout = setTimeout(() => controller.abort(), 2500)
     try {
-      const response = await fetch('/health', {
-        method: 'GET',
-        cache: 'no-cache'
-      })
-      if (response.ok) {
-        // Service is back, reload page
-        window.location.reload()
+      const response = await fetch(healthUrl, { cache: 'no-store', signal: controller.signal })
+      const bootId = response.headers.get('x-sub2api-boot-id')
+      // A rollback may restore a server without the header. Require a real
+      // health response so a proxy's HTML fallback cannot signal readiness.
+      if (
+        response.ok &&
+        (!previousBootId || bootId !== previousBootId) &&
+        (await response.json())?.status === 'ok'
+      ) {
+        reload()
         return
       }
     } catch {
-      // Service not ready yet
+      // Disconnects, probe timeouts and non-JSON proxy responses are transient.
+    } finally {
+      clearTimeout(timeout)
     }
-
-    if (i < maxRetries - 1) {
-      await new Promise((resolve) => setTimeout(resolve, retryDelay))
-    }
+    if (restarting.value) nextProbe = setTimeout(poll, interval)
   }
 
-  // After retries, reload anyway
-  window.location.reload()
+  nextProbe = setTimeout(poll, initialDelay)
 }
 
 function handleClickOutside(event: MouseEvent) {
@@ -918,6 +850,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  restarting.value = false
+  stopRestartPolling?.()
   document.removeEventListener('click', handleClickOutside)
 })
 </script>
