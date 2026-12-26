@@ -175,3 +175,7 @@ frontend/.pnpm-store/
 
 # Claude Code 工程技能纳入版本控制；个人本地设置不提交
 .claude/settings.local.json
+.agents/settings.local.json
+
+# PowerShell 模块分析缓存
+Microsoft/
