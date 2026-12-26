@@ -320,7 +320,7 @@
           {
             "mode": "payg",
             "base_urls": {
-              "chat_completions": "https://copilot.tencent.com"
+              "chat_completions": "https://www.workbuddy.cn"
             }
           }
         ]

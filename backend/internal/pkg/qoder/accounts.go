@@ -274,6 +274,7 @@ func (c Credentials) Identity() Identity {
 		UserType:         userType,
 		OrganizationID:   c.OrganizationID,
 		OrganizationName: c.OrganizationName,
+		Realm:            c.NormalizedRealm(),
 	}
 }
 

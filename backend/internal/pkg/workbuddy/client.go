@@ -32,10 +32,16 @@ import (
 	"github.com/andybalholm/brotli"
 )
 
-// 上游基址（realm 路由表，来源：workbuddy2api-panel internal/upstream/client.go New()）。
+// 上游基址（realm 路由表）。
 const (
-	// chatBaseCN CN chat 域（copilot.tencent.com）：chat completions、模型目录、growth 域。
-	chatBaseCN = "https://copilot.tencent.com"
+	// chatBaseCN CN 客户端接口基址（wb-cn W2 f0cb557f + panel ChatBaseCN）：
+	// chat completions、token refresh、growth/search 与 /console/... 企业模型目录默认走
+	// www.workbuddy.cn（billing 仍走 billingBaseCN，不变）。
+	// 注意：/v3/config 不跟随本基址换 host，固定走 rpcBaseCN（见 v3ConfigBase）。
+	chatBaseCN = "https://www.workbuddy.cn"
+	// rpcBaseCN CN 原 RPC 基址（copilot.tencent.com）：仅用于 /v3/config，避免未验证的
+	// /v3/config 换 host 引发 12403。不受 WB_CN_CHAT_BASE 覆盖影响。
+	rpcBaseCN = "https://copilot.tencent.com"
 	// billingBaseCN CN billing 域（codebuddy.cn）：余额 / 签到 / 活跃上报。
 	billingBaseCN = "https://www.codebuddy.cn"
 	// webBaseCN 官网（workbuddy.cn）域：部分「任务领奖」类接口只在此域提供
@@ -149,10 +155,9 @@ func readDecodedBody(resp *http.Response, limit int64) ([]byte, error) {
 	return decodeResponseBody(resp, raw)
 }
 
-// chatBase 按 realm 返回 chat/growth 域基址。CN 域支持 WB_CN_CHAT_BASE 环境变量
-// 覆盖（移植自 workbuddy2api-panel 7fcc20a cn.chat_base：官方桌面端已改用
-// www.workbuddy.cn，copilot.tencent.com 对部分海外出口 TLS 握手复位；空 = 回落
-// 内置默认）。service 层 workbuddyChatBaseURL 同口径，两处必须同步改。
+// chatBase 按 realm 返回 chat/refresh/企业模型目录基址。CN 默认 https://www.workbuddy.cn，
+// 支持 WB_CN_CHAT_BASE 环境变量覆盖（空 = 回落内置默认）。/v3/config 不走本方法，
+// 固定走 v3ConfigBase，防止换 host 引发 12403。
 func (c *Client) chatBase(cred Credentials) string {
 	if cred.IsGlobal() {
 		return globalBase
@@ -161,6 +166,15 @@ func (c *Client) chatBase(cred Credentials) string {
 		return strings.TrimSuffix(v, "/")
 	}
 	return chatBaseCN
+}
+
+// v3ConfigBase /v3/config 专用基址：固定走原 RPC 基址（CN copilot.tencent.com），
+// 与 chat/refresh/企业模型目录的新 www.workbuddy.cn 基址隔离。
+func (c *Client) v3ConfigBase(cred Credentials) string {
+	if cred.IsGlobal() {
+		return globalBase
+	}
+	return rpcBaseCN
 }
 
 // billingBase 按 realm 返回 billing 域基址。
@@ -240,7 +254,12 @@ func (c *Client) doJSONRaw(ctx context.Context, req *http.Request) (apiEnvelope,
 	}
 	if resp.StatusCode >= 400 {
 		kind := classifyString(resp.StatusCode, string(raw))
-		return zero, raw, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200), RawBody: truncate(string(raw), 512)}
+		wwwAuth := truncate(strings.TrimSpace(resp.Header.Get("WWW-Authenticate")), 160)
+		return zero, raw, &Error{
+			Kind: kind, Status: resp.StatusCode,
+			Msg: truncate(string(raw), 200), RawBody: truncate(string(raw), 512),
+			WWWAuthenticate: wwwAuth, Bare500: IsBareServer500(resp.StatusCode, raw),
+		}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -253,21 +272,28 @@ func (c *Client) doJSONRaw(ctx context.Context, req *http.Request) (apiEnvelope,
 		}
 		return env, raw, &Error{
 			Kind: kind, Status: resp.StatusCode,
-			Msg:     fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160)),
-			RawBody: truncate(string(raw), 512),
+			Msg:             fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160)),
+			RawBody:         truncate(string(raw), 512),
+			WWWAuthenticate: truncate(strings.TrimSpace(resp.Header.Get("WWW-Authenticate")), 160),
 		}
 	}
 	return env, raw, nil
 }
 
-// RefreshTokenRejectedError identifies an explicit rejection by the refresh endpoint.
-// A generic upstream HTTP status or error message does not prove revocation.
+// RefreshTokenRejectedError identifies an explicit rejection by the refresh endpoint
+// (business code 12153 or non-transient HTTP 401/403).
 type RefreshTokenRejectedError struct {
 	Code int
+	// Msg 可选的上游原始 msg / HTTP 状态说明（含 WWW-Authenticate 诊断），Error() 附带透出。
+	Msg string
 }
 
 func (e *RefreshTokenRejectedError) Error() string {
-	return fmt.Sprintf("WorkBuddy refresh token rejected (code=%d); reauthorization required", e.Code)
+	base := fmt.Sprintf("WorkBuddy refresh token rejected (code=%d); reauthorization required", e.Code)
+	if e.Msg != "" {
+		return base + ": " + e.Msg
+	}
+	return base
 }
 
 // RefreshToken 刷新 access token。成功返回更新后的凭证副本（缺省字段保留旧值），
@@ -291,14 +317,37 @@ func (c *Client) RefreshToken(ctx context.Context, cred Credentials) (Credential
 	env, raw, err := c.doJSONRaw(ctx, req)
 	if err != nil {
 		var upstream *Error
-		var response struct {
-			Code json.RawMessage `json:"code"`
-		}
-		if errors.As(err, &upstream) && (upstream.Status >= 500 || upstream.Status == http.StatusProxyAuthRequired) {
+		isUpstreamErr := errors.As(err, &upstream)
+		if isUpstreamErr && (upstream.Status >= 500 || upstream.Status == http.StatusProxyAuthRequired) {
 			return cred, err
 		}
-		if json.Unmarshal(raw, &response) == nil && (string(response.Code) == `12153` || string(response.Code) == `"12153"`) {
-			return cred, &RefreshTokenRejectedError{Code: 12153}
+		var response struct {
+			Code json.RawMessage `json:"code"`
+			Msg  string          `json:"msg"`
+		}
+		_ = json.Unmarshal(raw, &response)
+		codeStr := strings.TrimSpace(string(response.Code))
+		if codeStr == `12153` || codeStr == `"12153"` {
+			return cred, &RefreshTokenRejectedError{Code: 12153, Msg: response.Msg}
+		}
+		// HTTP 401/403（非 5xx/407 临时故障、非传输层网络错误）同样属于 refresh_token
+		// 被吊销/凭据拒绝（trae 606e440f 口径：12153 / 401 / 403 同族），保留原始 code/msg。
+		if isUpstreamErr && (upstream.Status == http.StatusUnauthorized || upstream.Status == http.StatusForbidden) {
+			code := upstream.Status
+			if codeStr != "" {
+				var n int
+				if _, serr := fmt.Sscanf(codeStr, "%d", &n); serr == nil && n != 0 {
+					code = n
+				}
+			}
+			detail := strings.TrimSpace(response.Msg)
+			if detail == "" {
+				detail = upstream.Msg
+			}
+			if upstream.WWWAuthenticate != "" {
+				detail = strings.TrimSpace(detail + " (WWW-Authenticate: " + upstream.WWWAuthenticate + ")")
+			}
+			return cred, &RefreshTokenRejectedError{Code: code, Msg: detail}
 		}
 		return cred, err
 	}
@@ -379,7 +428,12 @@ func (c *Client) ChatStreamContext(ctx context.Context, cred Credentials, body [
 			// 防御分支（>=400 不应产生 none）：返回原文让调用方兜底。
 			return nil, fmt.Errorf("upstream %d: %s", resp.StatusCode, truncate(string(raw), 200))
 		}
-		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200), RawBody: truncate(string(raw), 512)}
+		ue := &Error{
+			Kind: kind, Status: resp.StatusCode,
+			Msg: truncate(string(raw), 200), RawBody: truncate(string(raw), 512),
+			WWWAuthenticate: truncate(strings.TrimSpace(resp.Header.Get("WWW-Authenticate")), 160),
+			Bare500:         IsBareServer500(resp.StatusCode, raw),
+		}
 		if d, ok := ParseRetryAfter(resp.Header); ok {
 			ue.RetryAfter = d
 		}
@@ -420,7 +474,9 @@ const gptMinMaxTokens = 16
 //     发 low/max 是非法参数 400）；
 //  11. 指纹脱敏（sanitize.go：剥离 Claude Code 等客户端的 system prompt 指纹句，
 //     防上游渠道校验 400 code 11-128）；
-//  12. 注入 prompt_cache_key（上游前缀缓存命中可降费 ~17x）。
+//  12. global realm 注入 prompt_cache_key（CN 不注入，客户端自带原值保留）；
+//     另补 cache_retention / reasoning_summary / extra_vars 客户端形态字段并剔除
+//     store / prompt_cache_retention（均缺才补、已有不动）。
 //
 // body 不可解析时原样返回（坏 body 不在这里二次错误化，交给上游报真实参数错）。
 // SessionHeader 客户端声明的会话 ID 请求头（对齐 BuddyHub X-BuddyHub-Session-ID）。
@@ -453,6 +509,10 @@ func PrepareChatBodyWithSession(cred Credentials, body []byte, conversationID, s
 		return body
 	}
 	obj["stream"] = true
+	// 客户端侧提示字段（OpenAI SDK store / prompt_cache_retention），上游不认
+	// （panel 3cd9f52）；注意与注入的 cache_retention 区分，后者不删。
+	delete(obj, "store")
+	delete(obj, "prompt_cache_retention")
 	translateMaxCompletionTokens(obj)
 	clampGPTMinMaxTokens(obj)
 	if _, has := obj["stream_options"]; !has {
@@ -498,12 +558,53 @@ func PrepareChatBodyWithSession(cred Credentials, body []byte, conversationID, s
 		// reasoning_content → reasoning 镜像（Kimi/GLM 家族按 reasoning 读历史）。
 		mirrorUpstreamReasoning(obj)
 		sanitizeMessages(msgs)
+		// messages[].content 缺失 / null / [] 归一为 ""（panel b5ca65c，含 tool_calls
+		// assistant），放在工具配对与思考片段清理之后，覆盖清理阶段新产生的空数组。
+		normalizeMessageContent(obj)
 	}
+	// 客户端形态字段（cache_retention / reasoning_summary / extra_vars，panel a3bf457）：
+	// 放在 effort/thinking 归一与消息清理之后、序列化之前，缺才补、已有不动。
+	convKey := strings.TrimSpace(sessionKey)
+	if convKey == "" {
+		convKey = strings.TrimSpace(conversationID)
+	}
+	if convKey == "" {
+		convKey = conversationKeyFromObj(obj)
+	}
+	injectClientExtras(obj, cliVersion(cred), convKey, "")
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return body
 	}
+	// wb-cn W2 f0cb557f：CN 不再自动注入 prompt_cache_key（客户端自带的原值保留）；
+	// Global 照常 injectPromptCacheKey。
+	if !cred.IsGlobal() {
+		return out
+	}
 	return injectPromptCacheKey(out, cred.UID, conversationID, sessionKey)
+}
+
+// normalizeMessageContent 把 messages[].content 缺失 / nil / 空数组 [] 归一为 ""（panel b5ca65c）。
+// 不分角色（含带 tool_calls 的 assistant）；非空 parts 数组与字符串原样保留。
+func normalizeMessageContent(obj map[string]any) {
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, rawMsg := range msgs {
+		msg, ok := rawMsg.(map[string]any)
+		if !ok {
+			continue
+		}
+		c, has := msg["content"]
+		if !has || c == nil {
+			msg["content"] = ""
+			continue
+		}
+		if parts, ok := c.([]any); ok && len(parts) == 0 {
+			msg["content"] = ""
+		}
+	}
 }
 
 // translateMaxCompletionTokens 把 OpenAI 别名 max_completion_tokens 翻译为上游认的

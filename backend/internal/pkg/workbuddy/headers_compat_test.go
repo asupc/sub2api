@@ -2,9 +2,9 @@
 
 package workbuddy
 
-// headers_compat_test.go hub 全面对照移植（2026-10-29）批次 2 的回归测试：
-// X-Product 官方值 / X-Private-Data / 桌面 chat 兼容档（WB_DESKTOP_CHAT_COMPAT）
-// 的 SDK profile（去浏览器头 + x-stainless-* + B3 parent）。
+// headers_compat_test.go 桌面 chat 兼容档（WB_DESKTOP_CHAT_COMPAT）与 X-Private-Data 测试。
+// 5.13.x 起默认 chat 已采用官方 SDK 头集（无 X-Requested-With / X-CodeBuddy-Request /
+// acp-connection-id，带 x-stainless 7.39.0 与 X-Agent-*）；兼容档额外发 B3 parent 链。
 
 import (
 	"net/http"
@@ -19,10 +19,10 @@ func TestAttributionOfficialProductAndPrivateData(t *testing.T) {
 	if got := req.Header.Get("X-Product"); got != "SaaS" {
 		t.Errorf("X-Product=%q want SaaS（官方值）", got)
 	}
+	// 保留二开既有 X-Private-Data 默认 "true" 与 env 覆盖口径。
 	if got := req.Header.Get("X-Private-Data"); got != "true" {
-		t.Errorf("X-Private-Data=%q want true（官方桌面端默认）", got)
+		t.Errorf("X-Private-Data=%q want true（默认桌面口径）", got)
 	}
-	// WB_PRIVATE_DATA 显式覆盖。
 	t.Setenv("WB_PRIVATE_DATA", "false")
 	req2, _ := http.NewRequest(http.MethodPost, "https://example.com", nil)
 	injectAttribution(req2, Credentials{})
@@ -36,26 +36,29 @@ func TestDesktopChatCompatSDKProfile(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPost, "https://example.com", nil)
 	ChatHeaders(req, Credentials{UID: "u1", AccessToken: "tok"}, ChatMeta{})
 
-	// 浏览器系请求头在兼容档下不发。
-	for _, name := range []string{"Origin", "Referer", "Accept-Language", "X-Requested-With", "X-CodeBuddy-Request", "X-Machine-ID", "X-Session-ID"} {
+	// 5.13.x chat 不发浏览器系/旧版请求头（兼容档同样不发）。
+	for _, name := range []string{"Origin", "Referer", "Accept-Language", "X-Requested-With", "X-CodeBuddy-Request", "acp-connection-id", "X-Machine-ID", "X-Session-ID"} {
 		if req.Header.Get(name) != "" {
 			t.Errorf("兼容档不应发 %s", name)
 		}
 	}
-	// SDK 指纹族存在（值不钉死——宿主相关）。
+	// SDK 指纹族存在，版本为 7.39.0。
 	for _, name := range []string{
-		"x-stainless-lang", "x-stainless-package-version", "x-stainless-os",
-		"x-stainless-arch", "x-stainless-runtime", "x-stainless-runtime-version",
-		"x-stainless-retry-count",
+		"X-Stainless-Lang", "X-Stainless-Package-Version", "X-Stainless-OS",
+		"X-Stainless-Arch", "X-Stainless-Runtime", "X-Stainless-Runtime-Version",
+		"X-Stainless-Retry-Count",
 	} {
-		if _, has := req.Header[name]; !has {
+		if req.Header.Get(name) == "" {
 			t.Errorf("兼容档缺少 %s", name)
 		}
 	}
-	if _, has := req.Header["x-stainless-timeout"]; has {
-		t.Error("兼容档不应带 x-stainless-timeout（桌面预算未核实）")
+	if got := req.Header.Get("X-Stainless-Package-Version"); got != "7.39.0" {
+		t.Errorf("X-Stainless-Package-Version=%q want 7.39.0", got)
 	}
-	// B3 parent 族：四段 b3 与 traceparent 一致。
+	if _, has := req.Header["X-Stainless-Timeout"]; has {
+		t.Error("不应带 X-Stainless-Timeout（桌面预算未核实）")
+	}
+	// 兼容档额外 B3 parent 族：四段 b3 与 traceparent 一致。
 	b3 := firstHeader(req.Header["b3"]) // 直写小写键，Get 规范化查不到
 	parts := strings.Split(b3, "-")
 	if len(parts) != 4 {
@@ -89,19 +92,24 @@ func TestDesktopChatCompatDefaultOff(t *testing.T) {
 	os.Unsetenv("WB_DESKTOP_CHAT_COMPAT")
 	req, _ := http.NewRequest(http.MethodPost, "https://example.com", nil)
 	ChatHeaders(req, Credentials{UID: "u1", AccessToken: "tok"}, ChatMeta{})
-	// 默认关闭：走 RPC/CLI 头族（W1 起不再发浏览器 Origin / X-Machine-ID）。
-	if req.Header.Get("X-CodeBuddy-Request") != "1" || req.Header.Get("X-Requested-With") != "XMLHttpRequest" {
-		t.Error("默认应发 X-CodeBuddy-Request / X-Requested-With")
-	}
-	for _, name := range []string{"Origin", "Referer", "X-Machine-ID", "X-Session-ID"} {
+	// 5.13.x 默认档：同样不发 X-CodeBuddy-Request / X-Requested-With / 浏览器头，
+	// 带 x-stainless-*，但不发兼容档专属的 B3 ParentSpanId / 四段 b3 / traceparent。
+	for _, name := range []string{"X-CodeBuddy-Request", "X-Requested-With", "Origin", "Referer", "X-Machine-ID", "X-Session-ID", "X-B3-ParentSpanId"} {
 		if req.Header.Get(name) != "" {
-			t.Errorf("默认不应发 %s", name)
+			t.Errorf("默认档不应发 %s", name)
 		}
 	}
-	if _, has := req.Header["x-stainless-lang"]; has {
-		t.Error("默认不应发 x-stainless-*")
+	if req.Header.Get("X-Stainless-Lang") == "" || req.Header.Get("X-Stainless-Package-Version") != "7.39.0" {
+		t.Errorf("默认档应带 5.13.x x-stainless 指纹: lang=%q ver=%q", req.Header.Get("X-Stainless-Lang"), req.Header.Get("X-Stainless-Package-Version"))
 	}
-	if req.Header.Get("X-B3-ParentSpanId") != "" {
-		t.Error("默认不应发 X-B3-ParentSpanId")
+	if _, has := req.Header["b3"]; has {
+		t.Error("默认档不应发四段 b3 单头")
+	}
+	if _, has := req.Header["traceparent"]; has {
+		t.Error("默认档不应发 traceparent")
+	}
+	// 默认档 ID 形态：CN X-Conversation-Request-ID 为 32 hex UUIDv7，X-Trace-ID 独立 32 hex。
+	if !isHexUUIDv7(req.Header.Get("X-Conversation-Request-ID")) {
+		t.Errorf("CN 轮主键应为 32 hex UUIDv7: %q", req.Header.Get("X-Conversation-Request-ID"))
 	}
 }

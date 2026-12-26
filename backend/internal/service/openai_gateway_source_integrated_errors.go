@@ -11,7 +11,8 @@ package service
 // 接入了平台分类，两条 CC 回退路径（Claude Code 的 /v1/messages 落点）遗漏——
 // 本文件把分派收敛为单点，三条路径共用。
 //
-// Trae 仅接管可明确识别的 4027 请求拒绝；其余 HTTP 错误沿用通用链。
+// Trae 接管可明确识别的 4027 工具 Schema 拒绝与 4011 access_rejected 端点级拒绝；
+// 其余 HTTP 错误沿用通用链（见 handleTraeUpstreamHTTPError）。
 
 import (
 	"context"

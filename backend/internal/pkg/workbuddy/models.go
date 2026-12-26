@@ -96,8 +96,25 @@ func (m dynModelEntry) modelInfo() ModelInfo {
 	}
 }
 
-// nonChatModel 判定是否非对话模型（应从模型列表过滤掉，选了报 code=11102）。三类规则：
+// knownMediaModelSet 已知媒体生成模型排除名单（含已下架及仅特定域有路由的条目，
+// 字节级提取自 panel images.go imageRouteRealm/imageDeadModels 与 videos.go
+// videoRouteRealm/videoDeadModels 的并集，见 fingerprints_generated.go）。
+var knownMediaModelSet = func() map[string]bool {
+	m := make(map[string]bool, len(fpKnownMediaModelIDs))
+	for _, id := range fpKnownMediaModelIDs {
+		m[id] = true
+	}
+	return m
+}()
+
+// knownMediaModel 报告 id 是否已知为媒体生成模型（兜底无 tags 窄表混入对话目录）。
+func knownMediaModel(id string) bool {
+	return knownMediaModelSet[strings.ToLower(strings.TrimSpace(id))]
+}
+
+// nonChatModel 判定是否非对话模型（应从模型列表过滤掉，选了报 code=11102）。规则：
 //   - id 前缀 nes-/completion-/codewise-：嵌入/补全/代码专用模型；
+//   - 已知媒体生成模型名单（panel f9e1a25 的一半：knownMediaModel 排除，不移植 MarkModelGone）；
 //   - maxOutputTokens ≤ 256：tiny 输出非对话模型；
 //   - tags 含生成类标签（图片/视频）：生成模型走专用端点。
 func nonChatModel(id string, maxOutputTokens int64, tags []string) bool {
@@ -106,6 +123,9 @@ func nonChatModel(id string, maxOutputTokens int64, tags []string) bool {
 		if strings.HasPrefix(id, p) {
 			return true
 		}
+	}
+	if knownMediaModel(id) {
+		return true
 	}
 	if maxOutputTokens > 0 && maxOutputTokens <= 256 {
 		return true
@@ -119,23 +139,21 @@ func nonChatModel(id string, maxOutputTokens int64, tags []string) bool {
 	return false
 }
 
-// FetchModels 拉取账号所在 realm 的模型目录。CN：/v3/config（IDE UA）与
-// /console/enterprises/personal/models（cli 面过滤）**并发**探测取并集，v3 条目
-// 优先（字段以 v3 为准），企业端点只补 v3 缺失的模型。global：/v3/config 三种 UA
-// （桌面三段式主路 + IDE + CLI）与企业端点家族（/v2 → /console 补缺）并发探测取并集。
-// 两路全失败才返回错误（单路失败降级为另一路结果）。
-//
-// 远端未下发 supportedEfforts 的模型按 realm 静态表兜底（见 fillStaticEfforts）。
+// FetchModels 拉取账号所在 realm 的模型目录。CN：/v3/config（IDE UA 主路 + 5.13.x RPC UA
+// 补充路）与 /console/enterprises/personal/models（cli 面过滤，走 chatBase 新基址）并发
+// 探测取并集——IDE 主路字段权威、不降低既有模型集合，RPC 路与企业路只补缺失 id。
+// global：/v3/config 三种 UA（桌面三段式主路 + IDE + CLI）与企业端点家族并发探测取并集。
+// 全部路径失败才返回错误（单路失败降级为其余成功路结果）。
 func (c *Client) FetchModels(ctx context.Context, cred Credentials) ([]ModelInfo, error) {
 	if cred.IsGlobal() {
 		return c.fetchGlobalModels(ctx, cred)
 	}
 	var (
-		wg                   sync.WaitGroup
-		enterprise, v3       []ModelInfo
-		enterpriseErr, v3Err error
+		wg                           sync.WaitGroup
+		enterprise, v3, v3RPC        []ModelInfo
+		enterpriseErr, v3Err, rpcErr error
 	)
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		enterprise, enterpriseErr = c.fetchEnterpriseModels(ctx, cred, "/console/enterprises/personal/models")
@@ -144,11 +162,16 @@ func (c *Client) FetchModels(ctx context.Context, cred Credentials) ([]ModelInfo
 		defer wg.Done()
 		v3, v3Err = c.fetchV3Models(ctx, cred, codeBuddyIDEUA)
 	}()
+	go func() {
+		defer wg.Done()
+		v3RPC, rpcErr = c.fetchV3Models(ctx, cred, v3ProbeUA(cred))
+	}()
 	wg.Wait()
-	if enterpriseErr != nil && v3Err != nil {
-		return nil, enterpriseErr // 两路全失败：返回企业端点错误（既有调用方语义）
+	if enterpriseErr != nil && v3Err != nil && rpcErr != nil {
+		return nil, enterpriseErr // 三路全失败：返回企业端点错误（保持既有错误语义）
 	}
-	out := mergeModelInfos(v3, enterprise)
+	out := mergeModelInfos(v3, v3RPC)
+	out = mergeModelInfos(out, enterprise)
 	if len(out) == 0 {
 		return nil, fmt.Errorf("models api returned empty list")
 	}
@@ -282,12 +305,14 @@ func (c *Client) fetchV3Models(ctx context.Context, cred Credentials, ua string)
 	return out, nil
 }
 
-// fetchV3ConfigModelMap 拉官方 IDE 配置目录，按模型 id 建表。
-// 该端点对 UA 敏感：必须带 CodeBuddy/CodeBuddyIDE 版本，否则 400 code=12403。
-// 同时解析试用横幅（ModelTrialBanner）：上游把「N 天免费试用」的模型只放在这里、
-// data.models 里没有，但该模型**实际可调用**——能力字段从 targetModelId 继承。
+// fetchV3ConfigModelMap 拉 /v3/config 配置目录，按模型 id 建表。
+// 基址固定走 v3ConfigBase（CN 原 RPC 基址 copilot.tencent.com，不随 chatBase 切到
+// www.workbuddy.cn，避免未验证 host 引发 12403）。头族对齐 panel 5.13.x：保留
+// X-Requested-With，去掉 X-CodeBuddy-Request，补 X-Client-* / X-Request-ID 与
+// 账号 DeviceToken 非空时的 X-Device-Token。
 func (c *Client) fetchV3ConfigModelMap(ctx context.Context, cred Credentials, ua string) (map[string]ModelInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.chatBase(cred)+"/v3/config", nil)
+	base := c.v3ConfigBase(cred)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v3/config", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -297,10 +322,14 @@ func (c *Client) fetchV3ConfigModelMap(ctx context.Context, cred Credentials, ua
 	if cred.UID != "" {
 		req.Header.Set("X-User-Id", cred.UID)
 	}
-	req.Header.Set("X-Domain", v3ConfigDomain(cred, c.chatBase(cred)))
+	req.Header.Set("X-Domain", v3ConfigDomain(cred, base))
 	req.Header.Set("X-Product", "SaaS")
+	req.Header.Set("X-Request-ID", NewMessageID())
+	injectClientIdentityHeaders(req, cred)
+	if cred.DeviceToken != "" {
+		req.Header.Set("X-Device-Token", cred.DeviceToken)
+	}
 	req.Header.Set("User-Agent", ua)
-	req.Header.Set("X-CodeBuddy-Request", "1")
 	resp, err := c.httpc().Do(req)
 	if err != nil {
 		return nil, err
@@ -341,10 +370,10 @@ func (c *Client) fetchV3ConfigModelMap(ctx context.Context, cred Credentials, ua
 		}
 		out[m.ID] = m.modelInfo()
 	}
-	// 补入试用横幅模型：能力字段从 targetModelId 继承（同族模型能力一致）。
+	// 补入试用横幅模型：能力字段从 targetModelId 继承（同族模型能力一致）；媒体模型同样剔除。
 	for _, b := range env.Data.ProductFeaturesConfig.ModelTrialBanner.Banners {
 		id := strings.TrimSpace(b.ModelID)
-		if id == "" {
+		if id == "" || knownMediaModel(id) {
 			continue
 		}
 		if _, exists := out[id]; exists {

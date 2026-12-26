@@ -118,7 +118,7 @@ const (
 // 客户端按 realm/variant 拼接，这里仅作为展示与可覆盖的默认值登记）。
 const (
 	// WorkBuddy：CN 与 global 两个 realm 的基址族。
-	DefaultWorkbuddyCNChatBaseURL    = "https://copilot.tencent.com"
+	DefaultWorkbuddyCNChatBaseURL    = "https://www.workbuddy.cn"
 	DefaultWorkbuddyCNBillingBaseURL = "https://www.codebuddy.cn"
 	DefaultWorkbuddyGlobalBaseURL    = "https://www.workbuddy.ai"
 	// Qoder：CN / Intl 两个 realm 的 openapi（业务）与 gateway（推理）基址。

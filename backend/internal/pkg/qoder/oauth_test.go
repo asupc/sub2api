@@ -24,6 +24,7 @@ func withRealm(t *testing.T, name, openapi string) {
 	// 测试里若留下官网域名就会打出真实网络请求。只保留注入的测试基址。
 	cfgCopy.Domain = ""
 	cfgCopy.Website = ""
+	cfgCopy.OpenAPIFallbacks = nil
 	RealmConfigs[name] = &cfgCopy
 	// 换基址即换宿主：清掉上个用例记下的 404 缓存，避免测试间互相污染
 	// （doJSONOpenAPI 的 (realm,path) 免探缓存是进程级的）。

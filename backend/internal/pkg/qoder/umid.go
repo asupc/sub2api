@@ -61,7 +61,7 @@ func identitySeedPath() string {
 	return filepath.Join(home, ".config", ".locale_cfg")
 }
 
-// MachineIdentity 原生机器身份（活动平台 desktop 头的六头真值来源）。
+// MachineIdentity 原生机器身份（活动平台 desktop 头与推理 SSE 机器头的真值来源）。
 type MachineIdentity struct {
 	MachineToken string
 	MachineType  string
@@ -131,9 +131,10 @@ func umidWarnOnce(category, message string) {
 // runRuntimeInfoFn 组件调用入口（包级变量：单测注入 stub，Windows 环境无法
 // 伪造 ELF 组件）。
 var runRuntimeInfoFn = runRuntimeInfo
+
 // runtimeInfoEnv 传给 runtime-info 的环境码：国内版 0、国际版 3（官方桌面端
 // 0.4.8 主进程 `region === "global" ? 3 : 0`）；QD_RUNTIME_INFO_ENV 可覆盖。
-// 这份身份只用于活动平台头，与推理链路无关。
+// 活动平台头与推理链路（经只读缓存 CachedMachineIdentity）共用这份身份。
 func runtimeInfoEnv(realm string) string {
 	def := "0"
 	if realm == "intl" {
@@ -207,9 +208,9 @@ type umidDiskDoc struct {
 }
 
 type umidDiskEntry struct {
-	MachineToken string    `json:"machineToken"`
-	MachineType  string    `json:"machineType"`
-	MachineCode  string    `json:"machineCode"`
+	MachineToken string `json:"machineToken"`
+	MachineType  string `json:"machineType"`
+	MachineCode  string `json:"machineCode"`
 	// Environment 采样时传给组件的环境码（cn=0 / intl=3）。旧缓存缺失或与
 	// 当前期望不匹配时失效重取——不同环境码下组件可能返回不同身份。
 	Environment string    `json:"environment,omitempty"`
@@ -316,6 +317,43 @@ func NativeMachineIdentity(realm, uid string) MachineIdentity {
 	umidMu.Lock()
 	umidMemCache[realm] = umidCacheEntry{At: time.Now()}
 	umidMu.Unlock()
+	return MachineIdentity{}
+}
+
+// identityDiskCacheEnabled QD_MACHINE_IDENTITY_CACHE 开关：默认开启（auto/on），
+// off/0/false/no/disable/disabled 关闭落盘读写（仅内存缓存）。
+func identityDiskCacheEnabled() bool {
+	switch strings.TrimSpace(strings.ToLower(os.Getenv("QD_MACHINE_IDENTITY_CACHE"))) {
+	case "off", "0", "false", "no", "disable", "disabled":
+		return false
+	}
+	return true
+}
+
+// CachedMachineIdentity 只读已缓存的原生机器身份（937aedb cached_machine_identity）：
+// 内存缓存（30m TTL）→ 落盘缓存（受 QD_MACHINE_IDENTITY_CACHE 约束，复用
+// loadUmidDisk 的环境码与三元组非空校验）。绝不调用 runRuntimeInfoFn 子进程，
+// 供每次推理 SSE 请求拼 cosy-machinetoken/type/code 头安全热路径使用；无缓存返回零值。
+func CachedMachineIdentity(realm string) MachineIdentity {
+	if realm == "" {
+		return MachineIdentity{}
+	}
+	umidMu.Lock()
+	if hit, ok := umidMemCache[realm]; ok && time.Since(hit.At) < nativeIdentityTTL {
+		ident := hit.ident
+		umidMu.Unlock()
+		return ident
+	}
+	umidMu.Unlock()
+
+	if identityDiskCacheEnabled() {
+		if ident, ok := loadUmidDisk(realm); ok {
+			umidMu.Lock()
+			umidMemCache[realm] = umidCacheEntry{At: time.Now(), ident: ident}
+			umidMu.Unlock()
+			return ident
+		}
+	}
 	return MachineIdentity{}
 }
 

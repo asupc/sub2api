@@ -99,6 +99,7 @@ func (s *OpenAIGatewayService) qoderKeepaliveSend(entry qoder.KeepaliveEntry) er
 	if err != nil {
 		return fmt.Errorf("keepalive: payload marshal: %w", err)
 	}
+	beganMs := time.Now().UnixMilli()
 	encoded, err := applyQoderChatBody(account, origBody, entry.SessionID)
 	if err != nil {
 		return fmt.Errorf("keepalive: build body: %w", err)
@@ -122,12 +123,25 @@ func (s *OpenAIGatewayService) qoderKeepaliveSend(entry qoder.KeepaliveEntry) er
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if qoder.IsQueuedReject(string(body)) {
+			gwBase := qoderGatewayBaseOfURL(req.URL)
+			if resp.Request != nil {
+				if actual := qoderGatewayBaseOfURL(resp.Request.URL); actual != "" {
+					gwBase = actual
+				}
+			}
+			s.releaseQoderQueueLease(ctx, account, qoderQueueAttemptMetaFromWireBody([]byte(encoded), beganMs, gwBase))
+		}
 		return fmt.Errorf("keepalive: upstream http %d: %s", resp.StatusCode, string(body))
 	}
 	// 私有 SSE 信封已在分叉内包装；聚合只为确认请求走通（usage 不入账，
 	// 消耗 ≈ 一次缓存读，由账号侧额度自然反映）。
 	_, aggErr := qoder.AggregateStream(resp.Body, entry.Model, &qoder.UsageHolder{}, nil)
 	if aggErr != nil {
+		if qoder.IsQueuedReject(aggErr.Error()) {
+			gwBase := qoderGatewayBaseOfURL(req.URL)
+			s.releaseQoderQueueLease(ctx, account, qoderQueueAttemptMetaFromWireBody([]byte(encoded), beganMs, gwBase))
+		}
 		return fmt.Errorf("keepalive: aggregate: %w", aggErr)
 	}
 	logger.L().Debug("qoder cache keepalive ping sent",

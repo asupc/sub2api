@@ -14,6 +14,9 @@ func TestRealmConfigsGolden(t *testing.T) {
 	if cn.OpenAPI != "https://openapi.qoder.com.cn" || cn.Gateway != "https://gateway.qoder.com.cn" {
 		t.Fatalf("cn endpoints: %+v", cn)
 	}
+	if !reflect.DeepEqual(cn.OpenAPIFallbacks, []string{"https://gateway.qoder.com.cn"}) {
+		t.Fatalf("cn openapi fallbacks: %v", cn.OpenAPIFallbacks)
+	}
 	if cn.ClientID != "1c5e33e1-364d-4ce6-b02c-acaa81274a5c" {
 		t.Fatalf("cn client id: %s", cn.ClientID)
 	}
@@ -28,12 +31,16 @@ func TestRealmConfigsGolden(t *testing.T) {
 	}
 
 	intl := RealmConfigs["intl"]
-	if intl.OpenAPI != "https://openapi.qoder.sh" || intl.Gateway != "https://api3.qoder.sh" {
+	if intl.OpenAPI != "https://api.qoder.sh" || intl.Gateway != "https://api.qoder.sh" {
 		t.Fatalf("intl endpoints: %+v", intl)
 	}
-	if len(intl.GatewayFallbacks) != 2 ||
-		intl.GatewayFallbacks[0] != "https://api2.qoder.sh" ||
-		intl.GatewayFallbacks[1] != "https://api1.qoder.sh" {
+	if !reflect.DeepEqual(intl.OpenAPIFallbacks, []string{"https://openapi.qoder.sh"}) {
+		t.Fatalf("intl openapi fallbacks: %v", intl.OpenAPIFallbacks)
+	}
+	if len(intl.GatewayFallbacks) != 3 ||
+		intl.GatewayFallbacks[0] != "https://api3.qoder.sh" ||
+		intl.GatewayFallbacks[1] != "https://api2.qoder.sh" ||
+		intl.GatewayFallbacks[2] != "https://api1.qoder.sh" {
 		t.Fatalf("intl fallbacks: %+v", intl.GatewayFallbacks)
 	}
 	if intl.ClientID != "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb" {
@@ -61,7 +68,7 @@ func TestRealmFallbacks(t *testing.T) {
 	if !ValidRealm("intl") || ValidRealm("us") {
 		t.Fatal("ValidRealm")
 	}
-	if got := GatewayCandidates("intl"); len(got) != 3 || got[0] != "https://api3.qoder.sh" {
+	if got := GatewayCandidates("intl"); len(got) != 4 || got[0] != "https://api.qoder.sh" || got[1] != "https://api3.qoder.sh" {
 		t.Fatalf("intl candidates: %+v", got)
 	}
 	if got := GatewayCandidates("cn"); len(got) != 1 {
@@ -143,13 +150,13 @@ func TestEndpointConstants(t *testing.T) {
 
 // OpenAPICandidates 候选顺序与 intl 专属 center.qoder.sh（源 openapi_candidates）。
 func TestOpenAPICandidates(t *testing.T) {
-	// intl：主基址 -> center.qoder.sh -> openapi.{domain} -> website。
+	// intl：主基址(api.qoder.sh) -> openapi_fallbacks(openapi.qoder.sh) -> center.qoder.sh -> openapi.{domain} -> website。
 	intl := OpenAPICandidates("intl")
-	if len(intl) < 3 {
+	if len(intl) < 4 {
 		t.Fatalf("intl candidates too few: %v", intl)
 	}
-	if intl[0] != "https://openapi.qoder.sh" {
-		t.Fatalf("intl primary: %v", intl)
+	if intl[0] != "https://api.qoder.sh" || intl[1] != "https://openapi.qoder.sh" {
+		t.Fatalf("intl primary/fallback: %v", intl)
 	}
 	center := -1
 	openapiDomain := -1
@@ -179,8 +186,8 @@ func TestOpenAPICandidates(t *testing.T) {
 			t.Fatalf("cn must not include center.qoder.sh: %v", cn)
 		}
 	}
-	if cn[0] != "https://openapi.qoder.com.cn" {
-		t.Fatalf("cn primary: %v", cn)
+	if cn[0] != "https://openapi.qoder.com.cn" || cn[1] != "https://gateway.qoder.com.cn" {
+		t.Fatalf("cn primary/fallback: %v", cn)
 	}
 
 	// env 覆盖主基址（QD_{REALM}_OPENAPI）。
@@ -245,8 +252,11 @@ func TestRealmConfigForVPC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.VPCInstance != "acme" || len(cfg.GatewayFallbacks) != 0 {
+	if cfg.VPCInstance != "acme" || len(cfg.GatewayFallbacks) != 0 || len(cfg.OpenAPIFallbacks) != 0 {
 		t.Fatalf("cfg = %+v", cfg)
+	}
+	if open, err := OpenAPICandidatesFor("cn", "acme"); err != nil || len(open) != 1 || open[0] != cfg.OpenAPI {
+		t.Fatalf("vpc openapi candidates = %v, err=%v", open, err)
 	}
 	got, err := GatewayCandidatesFor("cn", "acme")
 	if err != nil {

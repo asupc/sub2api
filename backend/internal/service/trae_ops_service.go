@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -138,7 +139,7 @@ func (s *TraeOpsService) runOnce() {
 				continue
 			}
 			task = ApplyPlatformOpsTaskConfig(task, opsConfigs)
-			if !traeOpsTaskDue(task, LoadOpsState(account, task.ID), now, loc) {
+			if !traeOpsTaskDue(task, LoadOpsState(account, task.ID), now, loc, account.ID) {
 				continue
 			}
 			if runErr := RunPlatformOpsTask(ctx, s.accountRepo, task, account); runErr != nil {
@@ -152,15 +153,23 @@ func (s *TraeOpsService) runOnce() {
 //   - Hours 任务：当天触发点已到且上次成功早于该触发点；
 //   - Interval 任务：距上次执行满一个周期；
 //   - 退避顺延（entry.NextRun）优先于以上两条。
-func traeOpsTaskDue(task PlatformOpsTask, entry OpsStateEntry, now time.Time, loc *time.Location) bool {
+func traeOpsTaskDue(task PlatformOpsTask, entry OpsStateEntry, now time.Time, loc *time.Location, accountIDOpt ...int64) bool {
 	if !entry.NextRun.IsZero() && now.Before(entry.NextRun) {
 		return false
 	}
 	if len(task.Hours) > 0 {
 		local := now.In(loc)
+		accountKey := ""
+		if len(accountIDOpt) > 0 && accountIDOpt[0] > 0 {
+			accountKey = strconv.FormatInt(accountIDOpt[0], 10)
+		}
+		spreadMin := opsDailyJitterSpreadMinutes()
 		var lastScheduled time.Time
 		for _, hour := range task.Hours {
 			t := time.Date(local.Year(), local.Month(), local.Day(), hour, 0, 0, 0, loc)
+			if spreadMin > 0 && accountKey != "" {
+				t = jitteredSlotOnDate(accountKey, task.ID, local, hour, spreadMin, loc)
+			}
 			if !t.After(now) && t.After(lastScheduled) {
 				lastScheduled = t
 			}

@@ -32,9 +32,9 @@ type Credentials struct {
 	// DeviceToken 设备风控 Token（X-Device-Token 头）。登录时上游签发；空则不注入该头。
 	DeviceToken string `json:"device_token"`
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与 X-IDE-Version）。
-	// 空 = 内置默认 5.5.4（对齐官方分发包）。
+	// 空 = 按 realm 内置默认（CN 5.13.2 / global 5.13.4，见 headers.go）。
 	ClientVersion string `json:"client_version"`
-	// CLIVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认 2.137.1。
+	// CLIVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认 2.185.0。
 	CLIVersion string `json:"cli_version"`
 	// UserAgent 显式覆盖整串出站 UA（非空时全路径生效，优先于默认三段式）。
 	UserAgent string `json:"user_agent"`
@@ -156,21 +156,29 @@ func (c Credentials) IsEnterpriseSession() bool {
 // jwtTokenSource 提取 access token JWT payload 的 token_source 声明（空 = 无）。
 // 只解码不验签（真正鉴权由上游完成）；任何解析失败都按「无」处理，绝不报错。
 func jwtTokenSource(accessToken string) string {
+	return jwtStringClaim(accessToken, "token_source")
+}
+
+// jwtStringClaim 提取 access token JWT payload 中指定的字符串声明（兼容无填充与
+// 带填充 base64url；非 JWT / 解码失败返回空串）。对齐 panel jwtClaim。
+func jwtStringClaim(accessToken, claim string) string {
 	parts := strings.Split(strings.TrimSpace(accessToken), ".")
-	if len(parts) < 2 {
+	if len(parts) < 2 || claim == "" {
 		return ""
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
 	if err != nil {
+		raw, err = base64.URLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return ""
+		}
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(raw, &claims); err != nil {
 		return ""
 	}
-	var claims struct {
-		TokenSource string `json:"token_source"`
-	}
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return ""
-	}
-	return strings.TrimSpace(claims.TokenSource)
+	s, _ := claims[claim].(string)
+	return strings.TrimSpace(s)
 }
 
 // NeedsRefresh 报告 token 是否将在 within 内过期（或已过期 / 无 expiry）。

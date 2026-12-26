@@ -108,7 +108,7 @@ func qoderClientSessionKey(c *gin.Context) string {
 // （BuildAgentChatBody：baseprompt 骨架 + 消息压平/脱敏 + 模型 key 解析 +
 // qoder_encode）。clientSessionKey 为入站会话头解析出的会话键（可为空）。
 // 返回值是上游的编码载荷（不透明字符串）。
-func applyQoderChatBody(account *Account, body []byte, clientSessionKey string) ([]byte, error) {
+func applyQoderChatBody(account *Account, body []byte, clientSessionKey string, ginCtx ...*gin.Context) ([]byte, error) {
 	var openAIReq map[string]any
 	if err := json.Unmarshal(body, &openAIReq); err != nil {
 		return nil, fmt.Errorf("parse openai body for qoder: %w", err)
@@ -118,9 +118,17 @@ func applyQoderChatBody(account *Account, body []byte, clientSessionKey string) 
 		return nil, err
 	}
 	realm := qoderAccountRealm(account)
+	beganMs := time.Now().UnixMilli()
 	encoded, err := qoder.BuildAgentChatBody(openAIReq, sess, realm, clientSessionKey)
 	if err != nil {
 		return nil, fmt.Errorf("build qoder agent chat body: %w", err)
+	}
+	for _, c := range ginCtx {
+		if c != nil {
+			if meta := qoderQueueAttemptMetaFromWireBody([]byte(encoded), beganMs, ""); meta != nil {
+				c.Set(qoderAttemptMetaGinKey, meta)
+			}
+		}
 	}
 	// 一次性观测日志：结构化直传是否对本请求生效（与上游同一验证口径）。
 	if qoder.StructuredToolHistoryEnabledForRequest(openAIReq, realm) {
@@ -159,6 +167,9 @@ func applyQoderChatTransport(req *http.Request, account *Account, body []byte, o
 			req.Header.Add(key, v)
 		}
 	}
+	// 记录本次实际发出体的排队租约元数据到 req.Context()（每次 attempt 独立，
+	// 换主机重试经 req.Context() 继承；10605 释放租约时按 resp.Request 精确取回）。
+	attachQoderAttemptMetaToRequest(req, body, time.Now().UnixMilli())
 	return nil
 }
 
@@ -338,7 +349,7 @@ func (s *OpenAIGatewayService) wrapQoderChatResponse(ctx context.Context, accoun
 					}
 					if streamCtx.Err() == nil {
 						code, detail := qoderLearnStreamError(account, model, err)
-						s.applyQoderUpstreamFailurePolicy(ctx, account, code, detail)
+						s.applyQoderUpstreamFailurePolicy(ctx, account, code, detail, qoderAttemptMetaFromResponse(resp))
 						frame, _ := json.Marshal(qoderClientErrorPayload(code, detail))
 						if _, err := pipeWriter.Write([]byte("data: " + string(frame) + "\n\n")); err == nil {
 							_, _ = pipeWriter.Write([]byte("data: [DONE]\n\n"))
@@ -389,7 +400,7 @@ func (s *OpenAIGatewayService) handleQoderWrappedStreamError(ctx context.Context
 		return selected
 	}
 	code, detail := qoderLearnStreamError(account, model, err)
-	s.applyQoderUpstreamFailurePolicy(ctx, account, code, detail)
+	s.applyQoderUpstreamFailurePolicy(ctx, account, code, detail, qoderAttemptMetaFromResponse(resp))
 	status := classifyQoderUpstreamFailure(code, detail)
 	errBody, _ := json.Marshal(qoderClientErrorPayload(code, detail))
 	_ = resp.Body.Close()
@@ -600,7 +611,7 @@ func (s *OpenAIGatewayService) qoderCoolAccountForQuota(ctx context.Context, acc
 //	402 积分耗尽             → qd_quota 清零 + status=error（签到成功自动恢复）；
 //	429 / 风控冷却           → SetRateLimited（尊重信封 retryAfterSeconds）；
 //	客户端错 / 瞬时错        → 不计 strike（客户端错透传；瞬时错交既有 failover 链）。
-func (s *OpenAIGatewayService) applyQoderUpstreamFailurePolicy(ctx context.Context, account *Account, code int, detail string) {
+func (s *OpenAIGatewayService) applyQoderUpstreamFailurePolicy(ctx context.Context, account *Account, code int, detail string, metaOpt ...*qoderAttemptMeta) {
 	if s == nil || account == nil || s.accountRepo == nil {
 		return
 	}
@@ -611,6 +622,12 @@ func (s *OpenAIGatewayService) applyQoderUpstreamFailurePolicy(ctx context.Conte
 		// 10605 排队（403 信封，免费档服务暂不可用）：冷却 retryAfterSeconds
 		//（缺省 30s，封顶 SoftRateMax），不罚号、不触发 token 刷新；单账号池
 		// 跳过冷却（429/排队是模型级状态，账号级冻结会拖死唯一账号的可用模型）。
+		// 释放排队租约 best-effort 先行，保持冷却+换号语义不变（937aedb）。
+		var meta *qoderAttemptMeta
+		if len(metaOpt) > 0 {
+			meta = metaOpt[0]
+		}
+		s.releaseQoderQueueLease(ctx, account, meta)
 		s.qoderCoolAccountForLimit(actionCtx, account, float64(qoder.RetryAfterSeconds(detail)))
 	case code == http.StatusForbidden && qoder.IsQuotaReject(detail):
 		// issue #108：额度类 403 长冷却换号，不刷新 token（配额不是凭证失效）。
@@ -689,7 +706,8 @@ func (s *OpenAIGatewayService) handleQoderUpstreamError(
 		// 下次请求继续撞排队。处置对齐流内路径（applyQoderUpstreamFailurePolicy
 		// 的 IsQueuedReject 分支）与测试连接路径：冷却 retryAfterSeconds
 		//（缺省 30s，封顶 SoftRateMax；单账号池跳过，见 qoderCoolAccountForLimit），
-		// 不刷新、不罚号，本次换号重试。
+		// 不刷新、不罚号，本次换号重试。冷却/换号前先 best-effort 释放排队租约。
+		s.releaseQoderQueueLease(ctx, account, qoderAttemptMetaFromResponse(resp, c))
 		cooldown, _ := qoder.EnvelopeCooldown(code, detail, false, true)
 		s.qoderCoolAccountForLimit(ctx, account, cooldown)
 		appendFailover("queued")
@@ -939,6 +957,10 @@ func (s *AccountTestService) testQoderAccountConnection(c *gin.Context, account 
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
+			// 10605 排队重试前与放弃重试前都 best-effort 归还排队租约。
+			if qoder.IsQueuedReject(string(body)) {
+				s.openaiGatewayService.releaseQoderQueueLease(ctx, account, qoderAttemptMetaFromResponse(resp, c))
+			}
 			if attempt == 0 && waitIfQueued(string(body)) {
 				continue
 			}
@@ -959,6 +981,9 @@ func (s *AccountTestService) testQoderAccountConnection(c *gin.Context, account 
 		_ = resp.Body.Close()
 		if streamErr == nil {
 			return nil
+		}
+		if qoder.IsQueuedReject(streamErr.Error()) {
+			s.openaiGatewayService.releaseQoderQueueLease(ctx, account, qoderAttemptMetaFromResponse(resp, c))
 		}
 		if attempt == 0 && waitIfQueued(streamErr.Error()) {
 			continue

@@ -9,6 +9,7 @@
   - `PlatformOpsTask{ID, Platform, Name, Hours, Interval, RunOne, IncludeDisabled}` 任务描述
   - `RunPlatformOpsTask`：账号级互斥锁 + `extra["ops_state"][taskID]` 状态记录（LastRun/LastOK/LastErr/Streak/Retries/NextRun）+ 当日失败退避（10min→30min，最多 2 次，跨日重置）
   - `nextDailyFire(now, hours, loc)`：每日定点计算（移植自 workbuddy2api-panel scheduler），时区默认 Asia/Shanghai，账号 `extra["ops_timezone"]`（IANA 名）可覆盖
+  - 按账号分钟打散（`latestAccountDailySlot` / `traeOpsTaskDue` 账号参数，2026-12-26 起）：Hours 定点任务的实际触发点在 `HH:00 + sha256(taskID|accountID|日期|hour) % (spread+1)` 分钟处确定性偏移（默认 `spread=30` 分钟，即整点后 0~30 分钟内按账号分散触发，同日同账号重启不变），避免多账号整点齐发上游签到/额度接口；`NextRun` 失败退避顺延优先级不变，手动触发不受影响。env `PLATFORM_OPS_JITTER_MINUTES` 可调整窗口分钟数（上限 60），设 `0` 或负值恢复整点触发（无稳定账号 ID 时亦回退整点）。
   - `PlatformOpsRunner` 注册表：各平台 OpsService 构造时自注册
 - 每平台一个 OpsService（`<platform>_ops_service.go`），克隆 CNProviderBalanceCheckService 的 Start/Stop/runOnce + ticker 骨架（tick 1min，按定点/NextRun 判定到期）。**当前构造即启动，无配置开关**（已知遗留）。
 - 通用 HTTP 端点（`handler/admin/platform_ops_handler.go`，无需为任务写路由）：

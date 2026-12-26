@@ -28,14 +28,45 @@ import (
 // randomReader 包内随机源，默认 crypto/rand；测试注入确定性Reader做黄金向量。
 var randomReader io.Reader = rand.Reader
 
-// COSY 协议版本（qoder_sign.py L522-526）：对齐官方 qodercli 1.1.75
-// （cosy-version 头与签名 payload 共用）；QD_COSY_VERSION 可覆盖。
+// COSY 协议版本（937aedb qoder_sign.py）：对齐 Qoder 桌面端 0.6.12 内置 worker
+// runtime 1.2.2-hotfix.2（cosy-version 头、签名 payload.cosyVersion 与 body
+// business.version 同源共用）；QD_COSY_VERSION 可覆盖。旧 1.1.75 被视为过期客户端。
 var COSYVersion = func() string {
 	if v := strings.TrimSpace(os.Getenv("QD_COSY_VERSION")); v != "" {
 		return v
 	}
-	return "1.1.75"
+	return defaultCOSYVersion
 }()
+
+// cosyProfile 客户端归属档案（QD_COSY_PROFILE，默认 app）：app=桌面 0.6.12
+// worker 头表；cli/legacy=旧 CLI 头表（版本仍为 COSYVersion，不回退 1.1.75）。
+func cosyProfile() string {
+	if p := strings.ToLower(strings.TrimSpace(os.Getenv("QD_COSY_PROFILE"))); p != "" {
+		return p
+	}
+	return "app"
+}
+
+// isLegacyCosyProfile 报告当前是否为 cli/legacy 旧档案。
+func isLegacyCosyProfile() bool {
+	switch cosyProfile() {
+	case "cli", "legacy":
+		return true
+	}
+	return false
+}
+
+// cosyClientType cosy-clienttype 头值：QD_COSY_CLIENTTYPE 可覆盖；未覆盖时
+// app 档案默认 "10"，cli/legacy 档案默认 "5"。每次调用读取 env 便于测试与热调。
+func cosyClientType() string {
+	if v := strings.TrimSpace(os.Getenv("QD_COSY_CLIENTTYPE")); v != "" {
+		return v
+	}
+	if isLegacyCosyProfile() {
+		return "5"
+	}
+	return "10"
+}
 
 // cosyUserAgent 官方 CLI 的推理/模型请求不设 User-Agent：签名 WASM 的头表
 // 里没有它，请求经打包的 undici fetch 发出，由 undici 补默认值 "undici"。
@@ -180,6 +211,8 @@ type Identity struct {
 	UserType         string
 	OrganizationID   string
 	OrganizationName string
+	// Realm 区域名（cn/intl），供推理 SSE 机器头只读查询该区域 UMID 缓存。
+	Realm string
 }
 
 // CosySession 单账号的 COSY 签名会话（qoder_sign.py L539-623）。
@@ -194,6 +227,8 @@ type CosySession struct {
 	AccessToken     string
 	// UserType 透传给上游请求体的 aliyun_user_type（build_qoder_body）。
 	UserType string
+	// Realm 区域名；为空时不查 UMID 身份缓存（对齐源 self.realm 空值跳过）。
+	Realm string
 
 	// tempKey 为 16 个 ASCII hex 字符，整体作为 UTF-8 字节充当 AES-128 的
 	// key/iv（key == iv）。已知熵 64 bit 属协议层限制（服务端以官方 RSA
@@ -223,6 +258,7 @@ func NewCosySession(id Identity) (*CosySession, error) {
 		MachineHostname: DeriveMachineHostname(uid),
 		AccessToken:     id.AccessToken,
 		UserType:        userType,
+		Realm:           id.Realm,
 	}
 	// 对齐 qoder_sign.py L555 uuid4().hex[:16] 的形态：16 个十六进制字符。
 	buf := make([]byte, 8)
@@ -293,20 +329,23 @@ func (s *CosySession) Sign(body, path, date, requestID string) (payloadB64, bear
 	return payloadB64, "Bearer COSY." + payloadB64 + "." + sig
 }
 
-// Headers 构造一次推理/模型接口的完整 COSY 签名头（qoder_sign.py L645-680，
-// 对齐 qodercli 1.1.75）。accept 传空串时默认 "text/event-stream"。
+// Headers 构造一次推理/模型接口的完整 COSY 签名头（937aedb qoder_sign.py
+// CosySession.headers）。accept 传空串时默认 "text/event-stream"。
+//
+// 默认 app 档案（桌面 0.6.12 worker）：cosy-clienttype=10、business-product/
+// scene=app、data-policy=disagree；SSE 不带 clientip、优先取只读 UMID 缓存的
+// machineToken/Type/Code（绝不拉起 runtime-info 子进程），非 SSE 用
+// clientip=machineId、token=machineId、type=5。QD_COSY_PROFILE=cli/legacy
+// 回退旧 CLI 头表。
 func (s *CosySession) Headers(body, rawURL, modelKey string, sse bool, accept string) http.Header {
 	if accept == "" {
 		accept = "text/event-stream"
 	}
 	_, date, bearer := s.Bearer(body, rawURL)
 	h := http.Header{}
-	h.Set("cosy-data-policy", "agree")
 	h.Set("content-type", "application/json")
-	h.Set("cosy-business-product", "cli")
 	h.Set("cosy-business-type", "agent")
-	h.Set("cosy-scene", "assistant")
-	h.Set("cosy-clienttype", "5")
+	h.Set("cosy-clienttype", cosyClientType())
 	h.Set("cosy-date", date)
 	h.Set("cosy-user", s.UID)
 	h.Set("cosy-key", s.CosyKey)
@@ -315,11 +354,46 @@ func (s *CosySession) Headers(body, rawURL, modelKey string, sse bool, accept st
 	h.Set("accept-encoding", "identity")
 	h.Set("cosy-version", COSYVersion)
 	h.Set("cosy-machineid", s.MachineID)
-	h.Set("cosy-machinetoken", s.MachineToken)
-	h.Set("cosy-machinetype", s.MachineType)
-	h.Set("cosy-clientip", "169.254.198.161")
 	h.Set("login-version", "v2")
 	h.Set("user-agent", cosyUserAgent)
+
+	if isLegacyCosyProfile() {
+		h.Set("cosy-data-policy", "agree")
+		h.Set("cosy-business-product", "cli")
+		h.Set("cosy-scene", "assistant")
+		h.Set("cosy-machinetoken", s.MachineToken)
+		h.Set("cosy-machinetype", s.MachineType)
+		h.Set("cosy-clientip", "169.254.198.161")
+	} else {
+		h.Set("cosy-data-policy", "disagree")
+		h.Set("cosy-business-product", "app")
+		h.Set("cosy-scene", "app")
+		if sse {
+			// 桌面 chatHeaders：不带 Cosy-ClientIp；UMID 缓存优先、派生值兜底。
+			var ident MachineIdentity
+			if s.Realm != "" {
+				ident = CachedMachineIdentity(s.Realm)
+			}
+			if ident.MachineToken != "" {
+				h.Set("cosy-machinetoken", ident.MachineToken)
+			} else {
+				h.Set("cosy-machinetoken", s.MachineToken)
+			}
+			if ident.MachineType != "" {
+				h.Set("cosy-machinetype", ident.MachineType)
+			} else {
+				h.Set("cosy-machinetype", s.MachineType)
+			}
+			if ident.MachineCode != "" {
+				h.Set("cosy-machinecode", ident.MachineCode)
+			}
+		} else {
+			// 桌面 cosyHeaders（模型清单/签到等）：ClientIp=machineId，Token=machineId，Type=5。
+			h.Set("cosy-clientip", s.MachineID)
+			h.Set("cosy-machinetoken", s.MachineID)
+			h.Set("cosy-machinetype", "5")
+		}
+	}
 	// issue #64：官方请求层对所有请求注入 Cosy-MachineOS，
 	// MachineHostname 只在 infer-sse 场景带；QD_COSY_OS_HEADERS=0 可关。
 	if cosyOSHeadersEnabled() {

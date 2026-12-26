@@ -68,6 +68,12 @@ type Error struct {
 	// RetryAfter 上游明示的等待时长（Retry-After / retry-after-ms / x-ratelimit-reset
 	// 头解析，见 ParseRetryAfter）。零值 = 上游未明示，冷却时长回落调用方计算值。
 	RetryAfter time.Duration
+	// WWWAuthenticate 响应头 WWW-Authenticate（截断前 160 字符）。单独存放不拼进
+	// Msg（避免透传给下游客户端），供 OAuth 刷新 401 诊断与内部排障读取。
+	WWWAuthenticate string
+	// Bare500 无业务码的裸 HTTP 500（IsBareServer500）：网关/会话侧瞬时故障，
+	// 调用方只换号不喂熔断/故障计数（panel 3cd9f52 Bare500）。
+	Bare500 bool
 }
 
 func (e *Error) Error() string {
@@ -225,14 +231,58 @@ var promptTooLongMarkers = []string{
 
 // alreadyCheckinMarkers 「今天已签到」关键词（上游对重复签到返回 code!=0，
 // 实测 code=10001/14001）。只对 *Error.Msg 做包含匹配（见 IsAlreadyCheckin）。
-var alreadyCheckinMarkers = []string{"已签到", "already"}
+var alreadyCheckinMarkers = []string{"已签到", "already", "repeat"}
 
 // checkinFailureMarkers 「这次没签成」的硬词（panel 03a50ce）：10001 也承载
 // 「企业账号不支持」等失败，且失败文案可能同时含「已签到」（如「签到失败，
 // 已签到天数不足 7 天」）。失败硬词必须压过 already。
 var checkinFailureMarkers = []string{"失败", "fail", "not started", "未开启", "不支持"}
 
+// HasAnyBusinessCode 报告响应体 JSON 是否为带非零业务码的信封（顶层或嵌套 code 字段，
+// 值非空且非 "0"/0 即算有业务码；非 JSON / 无 code / code=0 均返回 false）。
+// 移植自 panel client.go HasAnyBusinessCode（3cd9f52），参数为原始字节切片。
+func HasAnyBusinessCode(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	var root any
+	if err := json.Unmarshal(body, &root); err != nil {
+		return false
+	}
+	var walk func(any) bool
+	walk = func(value any) bool {
+		switch node := value.(type) {
+		case map[string]any:
+			if code, ok := node["code"]; ok && code != nil {
+				if s := strings.TrimSpace(fmt.Sprint(code)); s != "" && s != "0" {
+					return true
+				}
+			}
+			for _, child := range node {
+				if walk(child) {
+					return true
+				}
+			}
+		case []any:
+			for _, child := range node {
+				if walk(child) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(root)
+}
+
+// IsBareServer500 报告是否为无业务码的裸 HTTP 500（status==500 且 body 不含非零业务码）。
+// 供网关层跳过账号故障计数（只换号不罚号）。与 Error.Bare500 字段同口径。
+func IsBareServer500(status int, body []byte) bool {
+	return status == http.StatusInternalServerError && !HasAnyBusinessCode(body)
+}
+
 // isAlreadyCheckinMsg 文案是否表示「今天已签到」：含已签到词且不含失败硬词。
+// checkinFailureMarkers（失败 / fail 等）硬词压制优先于 already / repeat。
 func isAlreadyCheckinMsg(msg string) bool {
 	lower := strings.ToLower(msg)
 	hasAlready := false

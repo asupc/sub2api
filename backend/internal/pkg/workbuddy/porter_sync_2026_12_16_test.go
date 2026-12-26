@@ -111,7 +111,7 @@ func TestSessionKeyFromHeaderAndPriority(t *testing.T) {
 	if SessionKeyFromHeader("  ") != "" {
 		t.Error("empty header must map to empty key")
 	}
-	cred := cnCred()
+	cred := globalCred()
 	cred.UID = "0123456789abcdef"
 	body := []byte(`{"model":"m","conversation_id":"body-conv","messages":[{"role":"user","content":"hi"}]}`)
 	out := PrepareChatBodyWithSession(cred, body, "meta-conv", key)
@@ -120,7 +120,14 @@ func TestSessionKeyFromHeaderAndPriority(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got, want := parsed["prompt_cache_key"], buildCacheKey(cred.UID, key); got != want {
-		t.Fatalf("session key priority broken: got %v want %v", got, want)
+		t.Fatalf("Global session key priority broken: got %v want %v", got, want)
+	}
+	// CN 不注入 prompt_cache_key，即便有 sessionKey。
+	cnOut := PrepareChatBodyWithSession(cnCred(), body, "meta-conv", key)
+	var cnParsed map[string]any
+	_ = json.Unmarshal(cnOut, &cnParsed)
+	if _, has := cnParsed["prompt_cache_key"]; has {
+		t.Fatalf("CN 不应注入 prompt_cache_key: %v", cnParsed["prompt_cache_key"])
 	}
 }
 

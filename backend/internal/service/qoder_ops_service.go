@@ -218,7 +218,7 @@ func qoderOpsTaskDue(account *Account, task PlatformOpsTask, now time.Time) bool
 		return !now.Before(entry.NextRun)
 	}
 	if len(task.Hours) > 0 {
-		return latestDailySlot(now, task.Hours, platformOpsTimezone(account)).After(entry.LastRun)
+		return latestAccountDailySlot(account, task, now).After(entry.LastRun)
 	}
 	if task.Interval > 0 {
 		if entry.LastRun.IsZero() {

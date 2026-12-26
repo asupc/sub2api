@@ -2,10 +2,14 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"log"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -83,6 +87,71 @@ func nextDailyFire(now time.Time, hours []int, loc *time.Location) time.Time {
 		}
 	}
 	return earliest
+}
+
+// opsDailyJitterSpreadEnv 控制按账号每日定点触发抖动窗口（分钟）。
+// 默认 30（每个账号在每个小时整点后 [0,30] 分钟确定性偏移内触发），设为 0 或负值关闭抖动回到整点。
+const opsDailyJitterSpreadEnv = "PLATFORM_OPS_JITTER_MINUTES"
+const defaultOpsDailyJitterSpreadMin = 30
+
+func opsDailyJitterSpreadMinutes() int {
+	raw := strings.TrimSpace(os.Getenv(opsDailyJitterSpreadEnv))
+	if raw == "" {
+		return defaultOpsDailyJitterSpreadMin
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	if v > 60 {
+		v = 60
+	}
+	return v
+}
+
+// accountDailyJitterOffsetMin 用 sha256(taskID|accountKey|日期|hour) 生成确定性偏移，
+// 进程重启/多轮评估结果一致（同日同账号同小时固定在同一分钟）。
+func accountDailyJitterOffsetMin(accountKey, taskID string, y int, m time.Month, d, hour, spreadMin int) int {
+	if spreadMin <= 0 || accountKey == "" {
+		return 0
+	}
+	seed := taskID + "|" + accountKey + "|" + strconv.Itoa(y) + "-" + strconv.Itoa(int(m)) + "-" + strconv.Itoa(d) + "|" + strconv.Itoa(hour)
+	sum := sha256.Sum256([]byte(seed))
+	return int(binary.BigEndian.Uint32(sum[:4]) % uint32(spreadMin+1))
+}
+
+func jitteredSlotOnDate(accountKey, taskID string, day time.Time, hour, spreadMin int, loc *time.Location) time.Time {
+	base := time.Date(day.Year(), day.Month(), day.Day(), hour, 0, 0, 0, loc)
+	off := accountDailyJitterOffsetMin(accountKey, taskID, day.Year(), day.Month(), day.Day(), hour, spreadMin)
+	return base.Add(time.Duration(off) * time.Minute)
+}
+
+// latestAccountDailySlot 返回账号在抖动窗口下的最近一个已到触发点（跨日回退与
+// latestDailySlot 一致）；抖动关闭或无稳定账号 ID 时回退整点 latestDailySlot。
+func latestAccountDailySlot(account *Account, task PlatformOpsTask, now time.Time) time.Time {
+	accountKey := ""
+	if account != nil && account.ID > 0 {
+		accountKey = strconv.FormatInt(account.ID, 10)
+	}
+	return latestJitteredDailySlot(accountKey, task.ID, now, task.Hours, platformOpsTimezone(account), opsDailyJitterSpreadMinutes())
+}
+
+func latestJitteredDailySlot(accountKey, taskID string, now time.Time, hours []int, loc *time.Location, spreadMin int) time.Time {
+	if spreadMin <= 0 || accountKey == "" {
+		return latestDailySlot(now, hours, loc)
+	}
+	local := now.In(loc)
+	var latest time.Time
+	for _, h := range hours {
+		t := jitteredSlotOnDate(accountKey, taskID, local, h, spreadMin, loc)
+		if t.After(now) {
+			t = jitteredSlotOnDate(accountKey, taskID, local.AddDate(0, 0, -1), h, spreadMin, loc)
+		}
+		if latest.IsZero() || t.After(latest) {
+			latest = t
+		}
+	}
+	return latest
 }
 
 // opsStateBackoff 是失败退避间隔序列：当日第 1 次重试等 10 分钟，第 2 次等 30 分钟，

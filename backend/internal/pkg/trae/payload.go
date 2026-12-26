@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"os"
 	"strings"
 )
 
@@ -37,6 +38,12 @@ const (
 
 	// DefaultModel 未指定模型时的默认值（客户端清单里的现行名）。
 	DefaultModel = "deepseek-v4.1-flash"
+
+	// DefaultMaxModeReplyTokens Max Mode 请求缺少回复预算时的兜底 max_tokens（源 DEFAULT_MAX_MODE_REPLY_TOKENS，issue #310）。
+	DefaultMaxModeReplyTokens int64 = 64000
+	// EnvMaxModeWire 控制 Max Mode 请求侧真切换（__max + user_message_context）；默认开启，
+	// 值为 0/off/false/no（忽略大小写）时关闭并退回仅注入 is_max_mode 的旧行为。
+	EnvMaxModeWire = "BUDDY_SWITCH_TRAE_MAX_MODE_WIRE"
 )
 
 // modelConfigAliases 历史别名 / 大小写归一表：模型名（小写）→ (config_name, model_name)。
@@ -291,12 +298,37 @@ func PrepareLLMChatBody(src []byte, variant Variant, defaultModel, uid, deviceID
 	body["app_version_code"] = AppVersionCode
 	body["app_id"] = ChatAppID
 	body["package_type"] = ChatPackageType
-	// Max Mode（issue #53 三版）：官方目录 context_window_tokens 里 max > dev
-	// 的模型注入 is_max_mode:true——prompt_max_tokens 恒 168000 不变（实测该
-	// 字段不钳制实际上下文，1M 窗口由上游内部决策）；目录未同步 / 不支持
-	// 则不注入（不猜）。目录同步见 catalog.go 的 EnsureCatalog。
-	if _, _, ok := MaxModeWindow(variant.Region(), configName); ok {
+	// Max Mode（issue #53 三版 / #310）：官方目录 context_window_tokens 里 max > dev
+	// 的模型注入 is_max_mode:true，并在 max_mode_wire 开启（默认开）时把 model_name
+	// 切到 __max、注入 user_message_context.model_info 预算；顶层 prompt_max_tokens
+	// 仍保持 168000 不变。目录未同步 / 不支持则不注入（不猜）。
+	if _, maxWindow, ok := MaxModeWindow(variant.Region(), configName); ok {
 		body["is_max_mode"] = true
+		if MaxModeWireEnabled() {
+			// 源 payload.rs max_mode_wire 逻辑（二开 budget 恒为 nil，条目回复预算即兜底 64000）：
+			// inbound_reply 是原值 as_i64（未做 >0 过滤），仅在为 None 时把 max_tokens 写回请求体；
+			// reply 本身取「入站正整数 > 兜底 64000」。
+			inboundReply, hasInboundReply := maxTokensInt64(body["max_tokens"])
+			reply := DefaultMaxModeReplyTokens
+			if hasInboundReply && inboundReply > 0 {
+				reply = inboundReply
+			}
+			if !hasInboundReply {
+				body["max_tokens"] = reply
+			}
+			maxModel := maxModeModelName(modelName)
+			body["model_name"] = maxModel
+			promptBudget := maxWindow - reply
+			if promptBudget < 0 {
+				promptBudget = 0
+			}
+			body["user_message_context"] = map[string]any{
+				"model_info": map[string]any{
+					"model_name":        maxModel,
+					"prompt_max_tokens": promptBudget,
+				},
+			}
+		}
 	}
 
 	out, err := json.Marshal(body)
@@ -304,6 +336,41 @@ func PrepareLLMChatBody(src []byte, variant Variant, defaultModel, uid, deviceID
 		return src
 	}
 	return out
+}
+
+// MaxModeWireEnabled 报告 Max Mode 请求侧真切换是否开启（默认开，env=0/off/false/no 关闭）。
+func MaxModeWireEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvMaxModeWire))) {
+	case "0", "off", "false", "no":
+		return false
+	default:
+		return true
+	}
+}
+
+// maxModeModelName 由 ModelConfig 派生的 model_name 把 __dev 换成 __max
+// （源 max_model_name(model)：先复用别名映射再替换后缀；不以 __dev 结尾则追加 __max）。
+func maxModeModelName(derivedModelName string) string {
+	base := strings.TrimSuffix(derivedModelName, "__dev")
+	return base + "__max"
+}
+
+// maxTokensInt64 对应 Rust Value::as_i64：只认整数数值（不接受字符串或小数）。
+func maxTokensInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case float64:
+		if n == math.Trunc(n) && !math.IsInf(n, 0) {
+			return int64(n), true
+		}
+	}
+	return 0, false
 }
 
 // normalizeMessages 消息数组归一化（源 payload.rs normalize_messages，issue #154 B03）：

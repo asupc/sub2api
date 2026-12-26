@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -33,14 +34,23 @@ const v3ConfigPayload = `{"code":0,"data":{
   "productFeaturesConfig":{"ModelTrialBanner":{"banners":[{"modelId":"hy4-preview-f","targetModelId":"hy4-preview"}]}}
 }}`
 
-// TestFetchModelsCN CN 双路并发合并：v3 为主、企业端点补缺、cli 面过滤、非对话剔除。
+// TestFetchModelsCN CN 三路并发合并：v3 IDE 主路字段权威 + v3 RPC UA 补充路 + 企业端点补缺。
 func TestFetchModelsCN(t *testing.T) {
-	seenV3 := 0
+	var mu sync.Mutex
+	v3UAs := map[string]int{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v3/config", func(w http.ResponseWriter, r *http.Request) {
-		seenV3++
-		if r.Header.Get("User-Agent") != codeBuddyIDEUA {
-			t.Errorf("CN v3 探测应带 IDE UA，got %q", r.Header.Get("User-Agent"))
+		mu.Lock()
+		v3UAs[r.Header.Get("User-Agent")]++
+		mu.Unlock()
+		if r.Header.Get("X-CodeBuddy-Request") != "" {
+			t.Errorf("/v3/config 不应发 X-CodeBuddy-Request")
+		}
+		if r.Header.Get("X-Requested-With") != "XMLHttpRequest" {
+			t.Errorf("/v3/config 应带 X-Requested-With: XMLHttpRequest")
+		}
+		if r.Header.Get("X-Device-Token") != "dev-tok-v3" {
+			t.Errorf("/v3/config 应带 X-Device-Token，got %q", r.Header.Get("X-Device-Token"))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(v3ConfigPayload))
@@ -56,12 +66,17 @@ func TestFetchModelsCN(t *testing.T) {
 	defer srv.Close()
 	c := newTestClient(srv)
 
-	out, err := c.FetchModels(context.Background(), cnCred())
+	cred := cnCred()
+	cred.DeviceToken = "dev-tok-v3"
+	out, err := c.FetchModels(context.Background(), cred)
 	if err != nil {
 		t.Fatalf("FetchModels: %v", err)
 	}
-	if seenV3 == 0 {
-		t.Error("v3 探测未发起")
+	mu.Lock()
+	ideHits, rpcHits := v3UAs[codeBuddyIDEUA], v3UAs[v3ProbeUA(cred)]
+	mu.Unlock()
+	if ideHits == 0 || rpcHits == 0 {
+		t.Errorf("v3 IDE 与 RPC UA 两路均应探测：IDE=%d RPC=%d", ideHits, rpcHits)
 	}
 	byID := map[string]ModelInfo{}
 	for _, mi := range out {

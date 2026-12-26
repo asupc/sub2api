@@ -434,8 +434,13 @@ func RepackToolResultBlocks(messages []any) ([]any, bool) {
 		}
 		out = append(out, m)
 		i++
-		// 收集紧跟的结果与插队消息：tool 且 id 属本批 → 结果；assistant → 批次结束；
-		// 其余（user/developer/…）都是插队消息，移到整批结果之后。
+		// 收集紧跟的结果与插队消息：tool 且 id 属本批 → 结果；其余按边界规则处理。
+		// panel 5cb9471（B6）边界：只在两种情况 break——
+		//   ① 遇到带 tool_calls 的 assistant（下一组组头，不能被当插入物吞掉）；
+		//   ② 本批尚未收到任何结果（len(results)==0）时遇到 user（轮次边界，跨轮复用
+		//      tool_call_id 时防止误吸下一轮结果）。
+		// 普通无 tool_calls 的 assistant 与 system/developer 一样记入 between 后移；
+		// 若本批最终一条结果也没收到，between 原样落在原位、changed 不变，交 cleanup 处理。
 		var results, between []any
 	inner:
 		for i < len(messages) {
@@ -444,8 +449,7 @@ func RepackToolResultBlocks(messages []any) ([]any, bool) {
 				break
 			}
 			role, _ := mm["role"].(string)
-			switch {
-			case role == "tool":
+			if role == "tool" {
 				id, _ := mm["tool_call_id"].(string)
 				if want[id] {
 					results = append(results, mm)
@@ -455,13 +459,18 @@ func RepackToolResultBlocks(messages []any) ([]any, bool) {
 					between = append(between, mm)
 				}
 				i++
-			case role == "assistant":
-				// 任何 assistant 消息都结束本批。
-				break inner
-			default:
-				between = append(between, mm)
-				i++
+				continue
 			}
+			if role == "assistant" {
+				if next, _ := mm["tool_calls"].([]any); len(next) > 0 {
+					break inner
+				}
+			}
+			if len(results) == 0 && role == "user" {
+				break inner
+			}
+			between = append(between, mm)
+			i++
 		}
 		out = append(out, results...)
 		out = append(out, between...)

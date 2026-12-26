@@ -404,11 +404,76 @@ const (
 
 // ToolResultKeepChars 历史工具结果暴露面削减的单侧保留字符数
 // （TOOL_RESULT_KEEP_DEFAULT；0 = 完全关闭削减、回退全文回灌）。
-// 默认 2000，与源实现一致；集成方可按需调整。
+// 默认 2000，与源实现一致；每次调用优先读 QD_TOOL_RESULT_KEEP 环境变量，
+// 未设置时使用本包级变量（测试可直接覆写）。
 var ToolResultKeepChars = 2000
 
 // toolResultShrinkMargin 削后至少要省这么多字符，才值得加省略标记。
 const toolResultShrinkMargin = 200
+
+// toolResultKeepChars 每次调用解析单侧保留字符数（源 _tool_result_keep_chars）：
+// QD_TOOL_RESULT_KEEP 正整数 = 单侧保留字符数；0/off/none/false/no/disable/disabled = 0
+// （关闭削减）；未设置或非法值回落 ToolResultKeepChars；显式非正整数压为 0。
+func toolResultKeepChars() int {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("QD_TOOL_RESULT_KEEP")))
+	if raw == "" {
+		return ToolResultKeepChars
+	}
+	switch raw {
+	case "0", "off", "none", "false", "no", "disable", "disabled":
+		return 0
+	}
+	val, err := strconv.Atoi(raw)
+	if err != nil {
+		return ToolResultKeepChars
+	}
+	if val <= 0 {
+		return 0
+	}
+	return val
+}
+
+// toolResultScope 削减范围策略（源 _tool_result_scope，751b1f0 + 8e08baf）：
+//   - tail（默认）：保护最近 QD_TOOL_RESULT_KEEP_TAIL 条 role=tool 消息
+//     （默认 3，非法值回退 3，负数压到 0；N=0 即保护 0 条 = 全削）；
+//   - all（别名 stable/everything）：全削；
+//   - turn（别名 history/legacy/current）：旧 currentTurnStart 当前轮全保兼容逻辑。
+func toolResultScope() (string, int) {
+	scope := strings.ToLower(strings.TrimSpace(os.Getenv("QD_TOOL_RESULT_SCOPE")))
+	switch scope {
+	case "all", "stable", "everything":
+		return "all", 0
+	case "turn", "history", "legacy", "current":
+		return "turn", 0
+	}
+	rawN := strings.TrimSpace(os.Getenv("QD_TOOL_RESULT_KEEP_TAIL"))
+	if rawN == "" {
+		return "tail", toolResultKeepTailDefault
+	}
+	n, err := strconv.Atoi(rawN)
+	if err != nil {
+		n = toolResultKeepTailDefault
+	}
+	if n < 0 {
+		n = 0
+	}
+	return "tail", n
+}
+
+// mergeSystemMessagesEnabled 是否合并所有非空 system/developer 消息
+// （QD_MERGE_SYSTEM_MESSAGES 默认开；0/off/false/no/disable/disabled 忽略大小写
+// 时回退旧的只取第一条，源 _merge_system_messages_enabled）。
+func mergeSystemMessagesEnabled() bool {
+	raw := strings.TrimSpace(os.Getenv("QD_MERGE_SYSTEM_MESSAGES"))
+	if raw == "" {
+		return true
+	}
+	switch strings.ToLower(raw) {
+	case "0", "off", "false", "no", "disable", "disabled":
+		return false
+	}
+	return true
+}
 
 // currentTurnStart 「当前轮」起始下标（索引 >= 它的 tool 结果不削减，
 // _current_turn_start L3348-3361）：从末尾往前找最后一条 user/system/developer
@@ -452,9 +517,8 @@ func shrinkToolResult(text string, keep int) string {
 	if nl := strings.Index(tail, "\n"); nl != -1 && nl < keep/2 {
 		tail = tail[nl+1:]
 	}
-	omitted := pyLen(text) - pyLen(head) - pyLen(tail)
-	marker := fmt.Sprintf("\n[[qoder-proxy: 已省略 %d 字符历史工具结果；需要完整内容请重新执行该命令]]\n", omitted)
-	return head + marker + tail
+	// issue #48/#185：固定中性省略标记（常量由 Python AST 从源字节提取，不含字数与「命令」）。
+	return head + toolResultOmissionMarker + tail
 }
 
 // flattenResult 压平输出。
@@ -467,21 +531,49 @@ type flattenResult struct {
 // flattenMessages 把客户端会话压平成 Qoder 上游可接受的 {role, content} 序列
 // （flatten_messages L3435-3534，文本化路径——sub2api 网关已统一中间格式，
 // 结构化直传分支见 structured 参数，默认关闭走 fail-safe 文本化）：
-//   - 首个 system/developer 消息抽为 systemText（模板 system 的替换源）；
+//   - system/developer：默认把所有非空文本按出现顺序用 "\n\n" 合并为唯一
+//     systemText（QD_MERGE_SYSTEM_MESSAGES=off 回退只取第一条）；
 //   - user/assistant 原位保留（content 压平为字符串）；
 //   - tool 结果降级为 user 文本（上游历史上不认识 tool 角色），带
-//     TOOL_RESULT_MARKER 信封；历史（当前轮之前）按 ToolResultKeepChars 削减；
+//     TOOL_RESULT_MARKER 信封；非保护窗内按 toolResultKeepChars 削减；
 //   - assistant 的 tool_calls 序列化进 content（LEAK_MARKER + JSON 数组）；
 //   - assistant 的 reasoning_content 仅在 DeepSeek 族保留；
 //   - 未知角色降级为 user，不静默丢弃。
 func flattenMessages(messages []any, keepReasoning, structured bool) flattenResult {
 	var systemText *string
+	systemParts := []string{}
+	mergeSystem := mergeSystemMessagesEnabled()
 	flat := []map[string]any{}
 	images := []string{}
-	keep := ToolResultKeepChars
-	curStart := len(messages)
+	keep := toolResultKeepChars()
+	scope, tailN := toolResultScope()
+	protect := map[int]bool{}
 	if keep > 0 {
-		curStart = currentTurnStart(messages)
+		switch scope {
+		case "turn":
+			curStart := currentTurnStart(messages)
+			for i := curStart; i < len(messages); i++ {
+				protect[i] = true
+			}
+		case "tail":
+			if tailN > 0 {
+				toolIdx := make([]int, 0, len(messages))
+				for i, m := range messages {
+					if mm, ok := m.(map[string]any); ok {
+						if role, _ := mm["role"].(string); role == "tool" {
+							toolIdx = append(toolIdx, i)
+						}
+					}
+				}
+				start := len(toolIdx) - tailN
+				if start < 0 {
+					start = 0
+				}
+				for _, idx := range toolIdx[start:] {
+					protect[idx] = true
+				}
+			}
+		}
 	}
 	for idx, m := range messages {
 		mm, ok := m.(map[string]any)
@@ -494,9 +586,13 @@ func flattenMessages(messages []any, keepReasoning, structured bool) flattenResu
 		images = append(images, imgs...)
 		switch role {
 		case "system", "developer":
-			if systemText == nil && text != "" {
-				t := text
-				systemText = &t
+			if text != "" {
+				if mergeSystem {
+					systemParts = append(systemParts, text)
+				} else if systemText == nil {
+					t := text
+					systemText = &t
+				}
 			}
 		case "tool":
 			name, _ := mm["name"].(string)
@@ -505,7 +601,7 @@ func flattenMessages(messages []any, keepReasoning, structured bool) flattenResu
 				label = " (" + name + ")"
 			}
 			body := text
-			if keep > 0 && idx < curStart {
+			if keep > 0 && !protect[idx] {
 				body = shrinkToolResult(body, keep)
 			}
 			if structured {
@@ -597,8 +693,16 @@ func flattenMessages(messages []any, keepReasoning, structured bool) flattenResu
 			}
 		}
 	}
+	if mergeSystem && len(systemParts) > 0 {
+		joined := strings.Join(systemParts, "\n\n")
+		systemText = &joined
+	}
 	return flattenResult{systemText: systemText, messages: flat, images: images}
 }
+
+// MarshalNoEscape 关闭 HTML 转义的紧凑 JSON 序列化（对齐 Python
+// json.dumps(..., ensure_ascii=False, separators=(",", ":"))，无尾随换行）。
+func MarshalNoEscape(v any) string { return marshalNoEscape(v) }
 
 // marshalNoEscape 关闭 HTML 转义的 JSON 序列化（对齐 Python
 // json.dumps(..., ensure_ascii=False)）。
@@ -1228,6 +1332,10 @@ func BuildAgentChatBody(openAIReq map[string]any, session *CosySession, realm st
 	}
 	body["request_set_id"] = UUID4()
 	body["session_id"] = UUID4() // 占位；下方 AssignSessionID 可能按前缀亲和覆写
+	// 桌面 app 档案（0.6.12 worker）：session_type=app；cli/legacy 保留模板 qodercli。
+	if !isLegacyCosyProfile() {
+		body["session_type"] = "app"
+	}
 	body["stream"] = true
 	body["agent_id"] = "agent_common"
 	aliyunUserType := session.UserType
@@ -1357,6 +1465,9 @@ func BuildAgentChatBody(openAIReq map[string]any, session *CosySession, realm st
 	}
 	biz["name"] = name
 	setDefault(biz, "product", "cli")
+	if !isLegacyCosyProfile() {
+		biz["product"] = "app"
+	}
 	setDefault(biz, "type", "agent")
 	setDefault(biz, "stage", "start")
 	// 计费归属（移植 qoder2api-hub PR #119 / f686228）：官方 CLI 的 business 块

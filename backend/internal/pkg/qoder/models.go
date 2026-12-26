@@ -502,9 +502,11 @@ func (c *Client) FetchModels(ctx context.Context, realm string, sess *CosySessio
 	}
 	modelsCacheMu.Unlock()
 
-	dynamic, err := c.fetchDynamicModels(ctx, realm, sess, vpc)
-	if err != nil {
-		// 动态失败：回退静态快照全量（不写缓存，下次仍尝试动态）
+	dynamicV3 := c.fetchDynamicModelsV3(ctx, realm, sess, vpc)
+	dynamicV2, err := c.fetchDynamicModels(ctx, realm, sess, vpc)
+	dynamic := mergeDynamicModelLists(dynamicV3, dynamicV2)
+	if len(dynamic) == 0 && err != nil {
+		// 动态全失败：回退静态快照全量（不写缓存，下次仍尝试动态）
 		static, serr := StaticModels(realm)
 		if serr != nil {
 			return nil, fmt.Errorf("qoder: dynamic model list: %v; static catalog: %w", err, serr)
@@ -547,7 +549,7 @@ func (c *Client) fetchDynamicModels(ctx context.Context, realm string, sess *Cos
 	for _, host := range hosts {
 		rawURL := host + ModelsPath
 		headers := sess.Headers(signBody, rawURL, "", false, "application/json")
-		headers.Set("User-Agent", ClientUA)
+		// 源 _read_dynamic_models_v2 保留 sess.headers 的 user-agent: undici（不覆写 ClientUA）。
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, strings.NewReader(signBody))
 		if err != nil {
 			return nil, err
@@ -607,6 +609,135 @@ func (c *Client) fetchDynamicModels(ctx context.Context, realm string, sess *Cos
 		out = append(out, m)
 	}
 	return out, nil
+}
+
+// modelsV3ListPath 桌面端 0.6.12 新版模型目录路径（937aedb _read_dynamic_models_v3）。
+const modelsV3ListPath = "/qsvr/api/v3/model/list?categories=qcode"
+
+// fetchDynamicModelsV3 拉取 /qsvr/api/v3/model/list?categories=qcode（解析明文 JSON
+// 的 qcode 数组）。不走 COSY 签名，仅用原始 access_token 的 Bearer 头 + Cosy 版本/
+// 机器头，单次请求 10s 超时。企业 VPC 直接跳过（V3 仅公网网关提供），失败返回 nil。
+func (c *Client) fetchDynamicModelsV3(ctx context.Context, realm string, sess *CosySession, vpc string) []map[string]any {
+	if sess == nil {
+		return nil
+	}
+	cfg, err := RealmConfigFor(realm, vpc)
+	if err != nil || cfg.VPCInstance != "" {
+		return nil
+	}
+	if trimmed := strings.TrimSpace(vpc); trimmed != "" && trimmed != "public" && trimmed != "-" {
+		return nil
+	}
+	bases := []string{}
+	if hosts, herr := GatewayCandidatesFor(realm, vpc); herr == nil && len(hosts) > 0 {
+		bases = append(bases, strings.TrimRight(hosts[0], "/"))
+	}
+	r := realm
+	if !ValidRealm(r) {
+		r = "cn"
+	}
+	if r == "intl" && !slicesContains(bases, "https://api.qoder.sh") {
+		bases = append(bases, "https://api.qoder.sh")
+	}
+	for _, base := range bases {
+		if base == "" {
+			continue
+		}
+		rows := c.fetchDynamicModelsV3FromBase(ctx, base, sess)
+		if len(rows) > 0 {
+			return rows
+		}
+	}
+	return nil
+}
+
+func (c *Client) fetchDynamicModelsV3FromBase(ctx context.Context, base string, sess *CosySession) []map[string]any {
+	rawURL := base + modelsV3ListPath
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil
+	}
+	h := req.Header
+	h.Set("accept", "application/json")
+	h.Set("accept-encoding", "identity")
+	h.Set("authorization", "Bearer "+sess.AccessToken)
+	h.Set("cosy-clienttype", cosyClientType())
+	h.Set("cosy-version", COSYVersion)
+	h.Set("cosy-machineos", cosyMachineOS())
+	machineID := sess.MachineID
+	if machineID == "" {
+		machineID = DeriveID(sess.UID, "machine")
+	}
+	h.Set("cosy-machineid", machineID)
+	h.Set("user-agent", cosyUserAgent)
+	resp, err := c.http().Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var pm map[string]any
+	if err := json.Unmarshal(body, &pm); err != nil {
+		return nil
+	}
+	rows, ok := pm["qcode"].([]any)
+	if !ok || len(rows) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, item := range rows {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		key, _ := m["key"].(string)
+		if key == "" {
+			continue
+		}
+		// 原样保留全部字段（含 enable:false、price_factor:0），仅补 id/name/display_name。
+		row := copyShallow(m)
+		row["id"] = key
+		dn, _ := m["display_name"].(string)
+		if dn == "" {
+			dn = key
+		}
+		if _, ok := row["name"]; !ok {
+			row["name"] = dn
+		}
+		if _, ok := row["display_name"]; !ok {
+			row["display_name"] = dn
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+// mergeDynamicModelLists 合并 v3 与 v2 动态条目（937aedb read_dynamic_models）：
+// v3 条目排前，同 key v3 整条优先；v2 只补 v3 没有的 key；v3 为空直接回退 v2。
+func mergeDynamicModelLists(v3, v2 []map[string]any) []map[string]any {
+	if len(v3) == 0 {
+		return v2
+	}
+	merged := make([]map[string]any, 0, len(v3)+len(v2))
+	seen := make(map[string]bool, len(v3)+len(v2))
+	appendUnique := func(list []map[string]any) {
+		for _, m := range list {
+			key, _ := m["key"].(string)
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			merged = append(merged, m)
+		}
+	}
+	appendUnique(v3)
+	appendUnique(v2)
+	return merged
 }
 
 // dynamicEntryFields 指针字段区分「JSON 里缺失」与「显式 false」，

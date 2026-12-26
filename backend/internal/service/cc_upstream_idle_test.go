@@ -101,3 +101,70 @@ func TestCCUpstreamStreamIdlePolicy(t *testing.T) {
 		t.Fatalf("nil cfg must disable, got %s", got)
 	}
 }
+
+// TestCCUpstreamStreamIdleForModel B9：按 model / model|effort 覆盖 WorkBuddy 空闲超时，
+// Extra 优先于 env，非法秒数忽略，非 WorkBuddy 平台回落原默认。
+func TestCCUpstreamStreamIdleForModel(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 180}}}
+	t.Setenv("WB_MODEL_IDLE_TIMEOUT_SECONDS", `{"claude-sonnet":500,"env-only|low":90,"bad-env":0}`)
+
+	wb := &Account{
+		Platform: PlatformWorkbuddy,
+		Extra: map[string]any{
+			"wb_model_idle_timeout_seconds": map[string]any{
+				"DeepSeek-V4|High": 600,
+				"deepseek-v4":      200,
+				"claude-sonnet":    300,
+				"bad-zero":         0,
+				"bad-over":         3601,
+				"bad-str":          "abc",
+			},
+		},
+	}
+	if got := svc.ccUpstreamStreamIdleFor(wb, " DEEPSEEK-v4 ", " high "); got != 600*time.Second {
+		t.Fatalf("model|effort priority got %s want 600s", got)
+	}
+	if got := svc.ccUpstreamStreamIdleFor(wb, "deepseek-v4", "low"); got != 200*time.Second {
+		t.Fatalf("model key fallback got %s want 200s", got)
+	}
+	if got := svc.ccUpstreamStreamIdleFor(wb, "claude-sonnet", ""); got != 300*time.Second {
+		t.Fatalf("Extra should override env got %s want 300s", got)
+	}
+	if got := svc.ccUpstreamStreamIdleFor(wb, "env-only", "LOW"); got != 90*time.Second {
+		t.Fatalf("env merged entry got %s want 90s", got)
+	}
+	for _, m := range []string{"bad-zero", "bad-over", "bad-str", "unmapped"} {
+		if got := svc.ccUpstreamStreamIdleFor(wb, m, ""); got != 60*time.Second {
+			t.Fatalf("invalid/unmapped %s should fall back to CN 60s, got %s", m, got)
+		}
+	}
+	if got := ccUpstreamStreamIdleFor(wb, "deepseek-v4", "high"); got != 600*time.Second {
+		t.Fatalf("package-level ccUpstreamStreamIdleFor got %s want 600s", got)
+	}
+
+	// 字符串编码的 JSON map。
+	wbStr := &Account{
+		Platform: PlatformWorkbuddy,
+		Extra: map[string]any{
+			"wb_model_idle_timeout_seconds": `{"gpt-x":45}`,
+		},
+	}
+	if got := svc.ccUpstreamStreamIdleFor(wbStr, "GPT-X", ""); got != 45*time.Second {
+		t.Fatalf("string-encoded Extra map got %s want 45s", got)
+	}
+
+	// 其他平台：即使 Extra 有配置也忽略，回落原默认。
+	qd := &Account{Platform: PlatformQoder, Extra: wb.Extra}
+	if got := svc.ccUpstreamStreamIdleFor(qd, "deepseek-v4", "high"); got != 180*time.Second {
+		t.Fatalf("non-workbuddy must ignore overrides, got %s want 180s", got)
+	}
+
+	// 原函数签名与行为不变。
+	if got := svc.ccUpstreamStreamIdle(wb); got != 60*time.Second {
+		t.Fatalf("original ccUpstreamStreamIdle changed: got %s want 60s", got)
+	}
+	model, effort := ccUpstreamModelEffort([]byte(`{"model":"m1","reasoning_effort":"high"}`))
+	if model != "m1" || effort != "high" {
+		t.Fatalf("ccUpstreamModelEffort got (%q,%q)", model, effort)
+	}
+}

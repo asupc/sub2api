@@ -12,7 +12,12 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -141,6 +146,126 @@ func WorkbuddySessionStrikesResetExtra() map[string]any {
 	return map[string]any{workbuddySessionStrikesExtraKey: 0}
 }
 
+// ---------------------------------------------------------------------------
+// O2：作废 refresh_token 退避台账（存 account.Extra["wb_rt_reject_backoff"]）。
+// 思想来源 trae 606e440f：业务拒绝（12153 / 401 / 403）后对同一枚 rt 指纹记 6 小时
+// 退避；自动后台刷新在拿到锁后、发上游请求前检查并跳过；换 rt 或到期自动放行；
+// 刷新成功或手动刷新/重授权后清除。
+// ---------------------------------------------------------------------------
+
+const (
+	workbuddyRTRejectBackoffExtraKey = "wb_rt_reject_backoff"
+	workbuddyRTRejectBackoffDuration = 6 * time.Hour
+	workbuddyRTBackoffPersistTimeout = 5 * time.Second
+)
+
+// ErrWorkbuddyRTBackoffActive 自动后台刷新命中作废 rt 退避窗口而跳过的标识错误
+// （与 errRefreshSkipped 一起包装返回，不计入刷新失败或 provider 熔断连败）。
+var ErrWorkbuddyRTBackoffActive = errors.New("workbuddy refresh token in revocation backoff")
+
+// workbuddyRTFingerprint 取 refresh_token 的 sha256 hex 指纹（不存令牌原文）。
+func workbuddyRTFingerprint(rt string) string {
+	rt = strings.TrimSpace(rt)
+	if rt == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(rt))
+	return hex.EncodeToString(sum[:])
+}
+
+func workbuddyBackoffUntilValue(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	case json.Number:
+		i, _ := n.Int64()
+		return i
+	case string:
+		i, _ := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		return i
+	default:
+		return 0
+	}
+}
+
+// workbuddyRTBackoffActive 报告当前 rt 是否命中同一指纹且未到期的退避记录。
+func workbuddyRTBackoffActive(account *Account, currentRT string, now time.Time) bool {
+	if account == nil || len(account.Extra) == 0 {
+		return false
+	}
+	raw, ok := account.Extra[workbuddyRTRejectBackoffExtraKey]
+	if !ok || raw == nil {
+		return false
+	}
+	entry, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	fp, _ := entry["fp"].(string)
+	until := workbuddyBackoffUntilValue(entry["until"])
+	if fp == "" || until <= 0 || now.Unix() >= until {
+		return false
+	}
+	curFP := workbuddyRTFingerprint(currentRT)
+	return curFP != "" && curFP == fp
+}
+
+// setWorkbuddyRTBackoff 记录被拒 rt 的 6 小时退避（Extra 原子 key 合并写回 + 内存副本更新）。
+func (s *WorkbuddyOAuthService) setWorkbuddyRTBackoff(ctx context.Context, account *Account, rt string) {
+	if s == nil || account == nil {
+		return
+	}
+	fp := workbuddyRTFingerprint(rt)
+	if fp == "" {
+		return
+	}
+	entry := map[string]any{
+		"fp":    fp,
+		"until": time.Now().Add(workbuddyRTRejectBackoffDuration).Unix(),
+	}
+	if s.accountRepo != nil {
+		pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workbuddyRTBackoffPersistTimeout)
+		defer cancel()
+		if err := s.accountRepo.UpdateExtra(pCtx, account.ID, map[string]any{workbuddyRTRejectBackoffExtraKey: entry}); err != nil {
+			slog.Warn("workbuddy_rt_backoff_persist_failed", "account_id", account.ID, "error", err)
+		}
+	}
+	next := make(map[string]any, len(account.Extra)+1)
+	for k, v := range account.Extra {
+		next[k] = v
+	}
+	next[workbuddyRTRejectBackoffExtraKey] = entry
+	account.Extra = next
+}
+
+// clearWorkbuddyRTBackoff 清除退避记录（Extra 中写 null 由 Postgres jsonb || 语义删键，并删内存键）。
+func (s *WorkbuddyOAuthService) clearWorkbuddyRTBackoff(ctx context.Context, account *Account) {
+	if s == nil || account == nil || len(account.Extra) == 0 {
+		return
+	}
+	if _, exists := account.Extra[workbuddyRTRejectBackoffExtraKey]; !exists {
+		return
+	}
+	if s.accountRepo != nil {
+		pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workbuddyRTBackoffPersistTimeout)
+		defer cancel()
+		if err := s.accountRepo.UpdateExtra(pCtx, account.ID, map[string]any{workbuddyRTRejectBackoffExtraKey: nil}); err != nil {
+			slog.Warn("workbuddy_rt_backoff_clear_failed", "account_id", account.ID, "error", err)
+		}
+	}
+	next := make(map[string]any, len(account.Extra))
+	for k, v := range account.Extra {
+		if k != workbuddyRTRejectBackoffExtraKey {
+			next[k] = v
+		}
+	}
+	account.Extra = next
+}
+
 // BuildAccountCredentials 由登录凭证构造账号 credentials（强制 api_protocol=adaptive，
 // 使任意入站协议收敛到 raw Chat Completions 漏斗的 workbuddy 分叉）。
 func (s *WorkbuddyOAuthService) BuildAccountCredentials(cred *workbuddy.Credentials) map[string]any {
@@ -164,6 +289,9 @@ func (s *WorkbuddyOAuthService) RefreshAccountToken(ctx context.Context, account
 	if s == nil || s.refreshAPI == nil {
 		return nil, infraerrors.New(http.StatusServiceUnavailable, "WORKBUDDY_OAUTH_REFRESH_UNAVAILABLE", "WorkBuddy refresh coordinator is unavailable")
 	}
+	// 手动刷新入口（管理员点击刷新 / 请求路径 401 强刷 / 保活任务经 RefreshAccountToken）：
+	// 清除旧退避后正常尝试（Refresh 内按 force 标记同样跳过退避拦截），成功则不再写入退避。
+	s.clearWorkbuddyRTBackoff(ctx, account)
 	result, err := s.refreshAPI.RefreshIfNeeded(withWorkbuddyForcedRefresh(ctx), account, s.refresher, 0)
 	if err != nil {
 		var appErr *infraerrors.ApplicationError
@@ -252,6 +380,13 @@ func (r *WorkbuddyTokenRefresher) Refresh(ctx context.Context, account *Account)
 	if err != nil {
 		return nil, infraerrors.New(http.StatusBadRequest, "WORKBUDDY_OAUTH_INVALID_CREDENTIALS", "WorkBuddy account credentials are incomplete")
 	}
+	// O2 自动后台刷新退避检查：本方法由 OAuthRefreshAPI.refreshWorkbuddy 在持有分布式
+	// 刷新锁并重读 fresh 凭据后调用（即「拿到锁后、发上游请求前」）。ctx 带 force 标记的
+	// 为 RefreshAccountToken 手动链路（已先行清除退避），不拦截。
+	force, _ := ctx.Value(workbuddyForcedRefreshKey{}).(bool)
+	if !force && workbuddyRTBackoffActive(account, cred.RefreshToken, time.Now()) {
+		return nil, fmt.Errorf("%w: %w", errRefreshSkipped, ErrWorkbuddyRTBackoffActive)
+	}
 	proxyURL, err := r.oauthService.proxyURL(ctx, account.ProxyID)
 	if err != nil {
 		return nil, err
@@ -267,10 +402,16 @@ func (r *WorkbuddyTokenRefresher) Refresh(ctx context.Context, account *Account)
 	if err != nil {
 		var rejected *workbuddy.RefreshTokenRejectedError
 		if errors.As(err, &rejected) {
+			r.oauthService.setWorkbuddyRTBackoff(ctx, account, cred.RefreshToken)
 			return nil, workbuddyRefreshRejected(err)
 		}
-		return nil, infraerrors.New(http.StatusBadGateway, "WORKBUDDY_OAUTH_REFRESH_FAILED", "WorkBuddy token refresh failed")
+		var ue *workbuddy.Error
+		if errors.As(err, &ue) && ue.WWWAuthenticate != "" {
+			return nil, infraerrors.Newf(http.StatusBadGateway, "WORKBUDDY_OAUTH_REFRESH_FAILED", "WorkBuddy token refresh failed (WWW-Authenticate: %s)", ue.WWWAuthenticate).WithCause(err)
+		}
+		return nil, infraerrors.New(http.StatusBadGateway, "WORKBUDDY_OAUTH_REFRESH_FAILED", "WorkBuddy token refresh failed").WithCause(err)
 	}
+	r.oauthService.clearWorkbuddyRTBackoff(ctx, account)
 	merged := MergeCredentials(account.Credentials, workbuddyCredentialsAnyMap(newCred))
 	// 归一化强制 adaptive，防止历史数据缺该键后回落非 CC 路径。
 	merged["api_protocol"] = APIProtocolAdaptive

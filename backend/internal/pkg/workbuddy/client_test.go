@@ -138,8 +138,8 @@ func TestChatStreamContext(t *testing.T) {
 	if gotPath != chatCompletionsPath {
 		t.Errorf("path=%s want %s", gotPath, chatCompletionsPath)
 	}
-	if gotUA != "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0" {
-		t.Errorf("UA=%q", gotUA)
+	if gotUA != defaultWorkBuddyUA(cred) {
+		t.Errorf("UA=%q want %q", gotUA, defaultWorkBuddyUA(cred))
 	}
 	if gotAuth != "Bearer at" {
 		t.Errorf("Authorization=%q", gotAuth)
@@ -151,10 +151,32 @@ func TestChatStreamContext(t *testing.T) {
 	if so == nil || so["include_usage"] != true {
 		t.Error("应补 stream_options.include_usage")
 	}
-	// prompt_cache_key 黄金值（uid=0123456789abcdef, conv=conv-9）。
-	if gotBody["prompt_cache_key"] != "wb2a-01234567-"+sha256Hex16("0123456789abcdef|conv-9") {
-		t.Errorf("prompt_cache_key=%v", gotBody["prompt_cache_key"])
+	// wb-cn W2：CN 不再自动注入 prompt_cache_key（客户端自带则保留）。
+	if v, has := gotBody["prompt_cache_key"]; has {
+		t.Errorf("CN 不应自动注入 prompt_cache_key，got %v", v)
 	}
+	// Global 照常注入 prompt_cache_key（黄金值：uid=0123456789abcdef, conv=conv-9）。
+	gout := PrepareChatBody(globalCredWithUID("0123456789abcdef"), body, "conv-9")
+	var gParsed map[string]any
+	if err := json.Unmarshal(gout, &gParsed); err != nil {
+		t.Fatal(err)
+	}
+	if got := gParsed["prompt_cache_key"]; got != "wb2a-01234567-"+sha256Hex16("0123456789abcdef|conv-9") {
+		t.Errorf("Global prompt_cache_key=%v", got)
+	}
+	// CN 客户端自带 prompt_cache_key 原值保留。
+	cout := PrepareChatBody(cred, []byte(`{"model":"m","prompt_cache_key":"client-key","messages":[]}`), "conv-9")
+	var cParsed map[string]any
+	_ = json.Unmarshal(cout, &cParsed)
+	if cParsed["prompt_cache_key"] != "client-key" {
+		t.Errorf("CN 客户端自带 prompt_cache_key 应保留，got %v", cParsed["prompt_cache_key"])
+	}
+}
+
+func globalCredWithUID(uid string) Credentials {
+	c := globalCred()
+	c.UID = uid
+	return c
 }
 
 // TestChatStreamError 错误路径：429 分类 + Retry-After 头解析。

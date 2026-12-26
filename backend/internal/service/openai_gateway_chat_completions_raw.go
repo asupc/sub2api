@@ -337,7 +337,7 @@ func (s *OpenAIGatewayService) rawChatCompletionsURL(account *Account) (string, 
 		return traeChatURL(account)
 	}
 	if account.Platform == PlatformWorkbuddy {
-		// workbuddy：端点由账号 realm 决定（cn=copilot.tencent.com /
+		// workbuddy：端点由账号 realm 决定（cn=www.workbuddy.cn 或 WB_CN_CHAT_BASE /
 		// global=www.workbuddy.ai），不走账号 base_url。
 		cred, err := parseWorkbuddyCredentials(account)
 		if err != nil {
@@ -474,7 +474,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 						return true
 					}
 				}
-				terminal.ObserveDataLine(trimmedPayload)
+				terminal.observeDataLine(trimmedPayload, workbuddyStream)
 				if trimmedPayload != "[DONE]" {
 					observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
 					MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
@@ -593,6 +593,16 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	// 上游在任何终止信号之前结束：连接被 reset（scanErr != nil）或干净 EOF。
 	// 两者都不能再记成功——此前统一返回 nil error，把上游截断伪装成
 	// `HTTP 200 + usage 0/0`，客户端收到半截回答且 Ops 侧完全无感。
+	// WorkBuddy 额外：异常 finish_reason 或工具参数半截 JSON 也令 terminal 判未完成。
+	if workbuddyStream && terminal.wbGuard != nil && !clientAborted {
+		if reason := terminal.wbGuard.failureReason(); reason != "" {
+			logger.L().Warn("openai chat_completions raw: workbuddy stream guard rejected terminal",
+				zap.String("reason", reason),
+				zap.String("request_id", requestID),
+				zap.Int64("account_id", account.ID),
+			)
+		}
+	}
 	if !clientAborted && terminal.IsTruncated(clientOutputStarted) {
 		cause := scanErr
 		if cause == nil {

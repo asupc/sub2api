@@ -129,7 +129,7 @@ func TestBuildAgentChatBodyOverwrites(t *testing.T) {
 	if biz["name"] != "第二问：写个函数" {
 		t.Fatalf("business name = %v", biz["name"])
 	}
-	if biz["product"] != "cli" || biz["type"] != "agent" || biz["stage"] != "start" {
+	if biz["product"] != "app" || biz["type"] != "agent" || biz["stage"] != "start" {
 		t.Fatalf("business: %+v", biz)
 	}
 	if _, ok := biz["begin_at"].(float64); !ok {
@@ -599,8 +599,8 @@ func TestShrinkToolResult(t *testing.T) {
 	if pyLen(out) >= pyLen(long) {
 		t.Fatalf("must shrink: %d", pyLen(out))
 	}
-	if !strings.Contains(out, "已省略") {
-		t.Fatalf("omission marker missing: %q", out[:80])
+	if !strings.Contains(out, "已省略中间内容") || strings.Contains(out, "命令") || !strings.Contains(out, toolResultOmissionMarker) {
+		t.Fatalf("omission marker missing or non-neutral: %q", out[:80])
 	}
 	if !strings.HasPrefix(out, "yyyy") || !strings.HasSuffix(out, "yyyy") {
 		t.Fatal("head/tail must be preserved")

@@ -7,7 +7,7 @@ package service
 // （Anthropic / Responses / CC）都收敛到 chat_completions → 全部流量进
 // forwardAsRawChatCompletions，本文件在该漏斗做平台分叉：
 //
-//   - URL：realm → {chatBase}/v2/chat/completions（cn=copilot.tencent.com，
+//   - URL：realm → {chatBase}/v2/chat/completions（cn=www.workbuddy.cn 或 WB_CN_CHAT_BASE，
 //     global=www.workbuddy.ai；不走账号 base_url，上游域由 realm 唯一决定）；
 //   - 体：pkg/workbuddy.PrepareChatBody 归一化（强制 stream、max_tokens 翻译、
 //     tool_choice/role/image_url 归一、prompt_cache_key 注入；global 补兜底 system
@@ -456,6 +456,11 @@ func (s *OpenAIGatewayService) wrapWorkbuddyChatResponse(resp *http.Response, st
 		return fmt.Errorf("workbuddy aggregate stream read: %w", scan.Err)
 	}
 	if !scan.Terminal.Terminated() {
+		if scan.Terminal.wbGuard != nil {
+			if reason := scan.Terminal.wbGuard.failureReason(); reason != "" {
+				return fmt.Errorf("%w: %s", ErrOpenAIUpstreamStreamTruncated, reason)
+			}
+		}
 		return ErrOpenAIUpstreamStreamTruncated
 	}
 	if !scan.Terminal.sawDone {
@@ -483,8 +488,21 @@ func (s *OpenAIGatewayService) wrapWorkbuddyChatResponse(resp *http.Response, st
 // 上游错误 → 账号状态映射。
 // ---------------------------------------------------------------------------
 
-// resendWorkbuddyAdvisoryBlocks 同账号同 body 重发「建议重发」型 11-128 拦截，
-// 最多 workbuddyAdvisoryResendMax 次。非建议重发的 400 不改写响应体直接返回。
+// workbuddyModelParamInvalidRetryWait 11133 偶发参数拒绝的同号重试等待（panel 075bff3
+// paramInvalidRetryWait；测试可临时调小）。11153 修复重试不额外等待。
+var workbuddyModelParamInvalidRetryWait = 500 * time.Millisecond
+
+// resendWorkbuddyAdvisoryBlocks 同账号同 body 重发 WorkBuddy 可同号抢救的 400：
+//   - 11-128「建议重发」拦截：最多 workbuddyAdvisoryResendMax 次（400ms/800ms 退避）；
+//   - 11133 model_param_invalid 偶发拒绝：最多 1 次，等 500ms 后原 prepared body/头重发
+//     （panel 075bff3，钉死同号保住前缀缓存）；
+//   - 11153「must end with a user message」：最多 1 次，在尾部 tool 与连续 user 之间插入
+//     {"role":"assistant","content":""} 后重发（panel 963af34 ReplyAfterTools）；形态不符
+//     （ok=false，如 assistant prefill 结尾）不重发，直接按请求级 400 透传。
+//
+// 三类重试各自独立计数、总次数有界（默认最多 2+1+1=4 次），均钉死同一账号、复用原请求头与
+// 凭据。未重试或重试仍 400 时完整恢复 resp.Body，交由下游既有 400 请求级 fail-fast 透传，
+// 不罚号、不解粘性、不占轮转槽位。
 func (s *OpenAIGatewayService) resendWorkbuddyAdvisoryBlocks(
 	ctx context.Context,
 	req *http.Request,
@@ -494,29 +512,77 @@ func (s *OpenAIGatewayService) resendWorkbuddyAdvisoryBlocks(
 	resp *http.Response,
 	err error,
 ) (*http.Response, error) {
-	for attempt := 0; attempt < workbuddyAdvisoryResendMax && err == nil && resp != nil && resp.StatusCode == http.StatusBadRequest; attempt++ {
-		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
-		if rerr != nil {
-			resp.Body = io.NopCloser(bytes.NewReader(raw))
-			resp.ContentLength = int64(len(raw))
-			return resp, nil
+	readAndRestore := func(r *http.Response) []byte {
+		if r == nil || r.Body == nil {
+			return nil
 		}
+		raw, rerr := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		r.ContentLength = int64(len(raw))
+		if rerr != nil {
+			return nil
+		}
+		return raw
+	}
+	resend := func(sendBody []byte) {
+		retryReq := req.Clone(req.Context())
+		retryReq.Body = io.NopCloser(bytes.NewReader(sendBody))
+		retryReq.ContentLength = int64(len(sendBody))
+		retryReq.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(sendBody)), nil
+		}
+		resp, err = s.doOpenAIUpstream(retryReq, proxyURL, account)
+	}
+
+	for attempt := 0; attempt < workbuddyAdvisoryResendMax && err == nil && resp != nil && resp.StatusCode == http.StatusBadRequest; attempt++ {
+		raw := readAndRestore(resp)
 		if !workbuddy.IsAdvisoryBlock(string(raw)) {
-			resp.Body = io.NopCloser(bytes.NewReader(raw))
-			resp.ContentLength = int64(len(raw))
-			return resp, nil
+			break
 		}
 		delay := workbuddyAdvisoryResendBase * time.Duration(attempt+1)
 		slog.Warn("workbuddy advisory block (11-128), resending same body on same account",
 			"account_id", account.ID, "attempt", attempt+1, "max", workbuddyAdvisoryResendMax, "delay", delay)
 		if serr := sleepWithContext(ctx, delay); serr != nil {
-			return nil, serr
+			return resp, nil
 		}
-		retryReq := req.Clone(req.Context())
-		retryReq.Body = io.NopCloser(bytes.NewReader(body))
-		retryReq.ContentLength = int64(len(body))
-		resp, err = s.doOpenAIUpstream(retryReq, proxyURL, account)
+		resend(body)
+	}
+	if err != nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
+		return resp, err
+	}
+
+	// 11133 model_param_invalid 偶发同号重试一次（body 快照即本次实际发出的 JSON）。
+	sentBody := body
+	raw := readAndRestore(resp)
+	if workbuddy.IsModelParamInvalid(string(raw)) {
+		delay := workbuddyModelParamInvalidRetryWait
+		slog.Warn("workbuddy 11133 model_param_invalid, retrying once on same account after backoff",
+			"account_id", account.ID, "delay", delay)
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return resp, nil
+			}
+		}
+		resend(sentBody)
+		if err != nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
+			return resp, err
+		}
+		raw = readAndRestore(resp)
+	}
+
+	// 11153 工具结果后紧跟 user：插入空 assistant 修复后同号重试一次（每请求只做一次）。
+	if workbuddy.IsAfterToolsRefused(string(raw)) {
+		if fixed, ok := workbuddy.ReplyAfterTools(sentBody); ok {
+			slog.Warn("workbuddy 11153 after-tools refused, inserting empty assistant and retrying once on same account",
+				"account_id", account.ID)
+			resend(fixed)
+		} else {
+			slog.Warn("workbuddy 11153 after-tools refused with unfixable message shape, pass through 400 without rotate",
+				"account_id", account.ID)
+		}
 	}
 	return resp, err
 }
@@ -627,6 +693,23 @@ func (s *OpenAIGatewayService) applyWorkbuddyUpstreamErrorKind(
 	}
 
 	switch {
+	case workbuddy.IsBareServer500(resp.StatusCode, respBody):
+		// B2（panel 3cd9f52）：无业务码裸 HTTP 500 是网关/会话侧瞬时故障，不是账号的错。
+		// 只返回换号用 UpstreamFailoverError（shouldDisable=false、同号重试=false），
+		// 不调用 handleOpenAIAccountUpstreamError / rateLimitService，不冷却、不喂连败。
+		slog.Warn("workbuddy bare HTTP 500 without business code (rotate only, no account penalty)",
+			"account_id", account.ID, "message", upstreamMsg)
+		appendFailover("bare_500")
+		return true, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, false, false)
+
+	case resp.StatusCode == http.StatusBadRequest && (workbuddy.IsModelParamInvalid(body) || workbuddy.IsAfterToolsRefused(body)):
+		// W4 兜底：同号抢救已尽力（11133 重试仍 400 / 11153 修复后仍 400 / 11153 形态不符
+		// 无法修复）。请求级确定性拒绝与账号健康无关：不罚号、不冷却、不轮转全池，
+		// 原样 400 透传给客户端（与 KindBadParams 同口径）。
+		slog.Warn("workbuddy param/after-tools 400 after rescue budget (no punishment, no rotate)",
+			"account_id", account.ID, "message", upstreamMsg)
+		return true, nil
+
 	case kind == workbuddy.KindHardCredit:
 		// 402 / 14018+429 积分耗尽：快照清零 + status=error（wb_no_credit）+
 		// 不可调度；checkin/balance 成功后自动恢复。

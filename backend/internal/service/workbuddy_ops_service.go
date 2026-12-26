@@ -292,7 +292,7 @@ func (s *WorkbuddyOpsService) taskDue(account *Account, task PlatformOpsTask, no
 		return !now.Before(entry.NextRun)
 	}
 	if len(task.Hours) > 0 {
-		return latestDailySlot(now, task.Hours, platformOpsTimezone(account)).After(entry.LastRun)
+		return latestAccountDailySlot(account, task, now).After(entry.LastRun)
 	}
 	if task.Interval > 0 {
 		if entry.LastRun.IsZero() {
@@ -386,11 +386,14 @@ func (s *WorkbuddyOpsService) runCheckin(ctx context.Context, account *Account) 
 		}
 	}
 	// W8：自动补签（本月漏签且有补签卡，窗口对齐官方 canMakeup；失败静默不影响签到）。
-	if applied, merr := client.AutoMakeupMissed(ctx, cred); merr != nil {
-		log.Printf("[WorkbuddyOps] auto makeup account %d stopped: %v", account.ID, merr)
-	} else if len(applied) > 0 {
-		log.Printf("[WorkbuddyOps] auto makeup account %d applied: %s", account.ID, strings.Join(applied, ","))
-		msg += "；补签 " + strings.Join(applied, "、")
+	// O4：GL 跳过 CN 补签卡接口，减少无效上游请求（补签卡体系为 CN 个人成长体系）。
+	if !cred.IsGlobal() {
+		if applied, merr := client.AutoMakeupMissed(ctx, cred); merr != nil {
+			log.Printf("[WorkbuddyOps] auto makeup account %d stopped: %v", account.ID, merr)
+		} else if len(applied) > 0 {
+			log.Printf("[WorkbuddyOps] auto makeup account %d applied: %s", account.ID, strings.Join(applied, ","))
+			msg += "；补签 " + strings.Join(applied, "、")
+		}
 	}
 	return msg, nil
 }

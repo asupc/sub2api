@@ -8,10 +8,12 @@ package service
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/workbuddy"
 	"github.com/stretchr/testify/require"
 )
 
@@ -218,4 +220,47 @@ func wbCollectOpsTaskIDs(t *testing.T, repo *wbRepoRecorder) map[string]bool {
 // 领域常量兜底断言：ops 注册的平台名与 domain 常量一致（防止字符串漂移）。
 func TestWorkbuddyOpsService_PlatformConstant(t *testing.T) {
 	require.Equal(t, domain.PlatformWorkbuddy, PlatformWorkbuddy)
+}
+
+// TestWorkbuddyRunCheckinSkipsMakeupForGlobal O4：签到成功后仅 CN 调 AutoMakeupMissed，
+// GL 跳过补签卡接口（减少无效上游请求）。
+func TestWorkbuddyRunCheckinSkipsMakeupForGlobal(t *testing.T) {
+	var paths []string
+	wbStubClientFactory(t, func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.URL.Path)
+		switch {
+		case strings.Contains(r.URL.Path, "checkin-activity-status"):
+			// 今日已签到：already=true，跳过签到写请求与余额刷新，直达补签段。
+			return wbJSONResponse(200, `{"code":0,"data":{"active":true,"today_checked_in":true,"end_time":"2099-01-01 00:00:00"}}`), nil
+		case strings.Contains(r.URL.Path, "/activity/growth/streak"):
+			return wbJSONResponse(200, `{"code":0,"data":{"streak":{"days":3},"makeup_cards":{"balance":0}}}`), nil
+		default:
+			return wbJSONResponse(200, `{"code":0,"data":{}}`), nil
+		}
+	})
+	repo := &wbRepoRecorder{}
+	svc := NewWorkbuddyOpsService(repo, NewWorkbuddyOAuthService(repo, nil), nil, time.Minute)
+
+	cnAcc := wbWorkbuddyAccount()
+	_, err := svc.runCheckin(context.Background(), cnAcc)
+	require.NoError(t, err)
+	hasStreak := false
+	for _, p := range paths {
+		if strings.Contains(p, "/activity/growth/streak") {
+			hasStreak = true
+		}
+	}
+	require.True(t, hasStreak, "CN 签到后应调用 AutoMakeupMissed（查询 streak）")
+
+	// 清空记录，测 GL。
+	paths = nil
+	glAcc := wbWorkbuddyAccount()
+	glAcc.Credentials["realm"] = workbuddy.RealmGlobal
+	glAcc.Credentials["domain"] = "www.workbuddy.ai"
+	_, err = svc.runCheckin(context.Background(), glAcc)
+	require.NoError(t, err)
+	for _, p := range paths {
+		require.NotContains(t, p, "/activity/growth/", "GL 不应调用成长/补签卡接口: %s", p)
+		require.NotContains(t, p, "makeup", "GL 不应调用补签接口: %s", p)
+	}
 }

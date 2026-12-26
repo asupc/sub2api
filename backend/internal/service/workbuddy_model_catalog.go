@@ -32,6 +32,13 @@ func (c *workbuddyModelCatalogCache) get() []WorkbuddyModelCatalog {
 	return nil
 }
 
+// lastEntries 返回最近一次写入的目录条目（无论 TTL 是否过期，供 B3 失败时保留旧 live 快照）。
+func (c *workbuddyModelCatalogCache) lastEntries() []WorkbuddyModelCatalog {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.entries
+}
+
 func (s *WorkbuddyOAuthService) GetModelCatalog(ctx context.Context, refresh bool) ([]WorkbuddyModelCatalog, error) {
 	cache := &s.modelCatalog
 	if !refresh {
@@ -45,6 +52,13 @@ func (s *WorkbuddyOAuthService) GetModelCatalog(ctx context.Context, refresh boo
 				return entries, nil
 			}
 		}
+		// B3：先取上一次缓存，作为本轮刷新失败时可沿用的上次 live 快照来源。
+		prevLive := map[string][]workbuddy.ModelInfo{}
+		for _, pe := range cache.lastEntries() {
+			if pe.Status == "live" && len(pe.Models) > 0 {
+				prevLive[pe.Realm] = pe.Models
+			}
+		}
 		// Bound the shared refresh independently of any one browser's request lifetime.
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 18*time.Second)
 		defer cancel()
@@ -55,7 +69,9 @@ func (s *WorkbuddyOAuthService) GetModelCatalog(ctx context.Context, refresh boo
 		entries := []WorkbuddyModelCatalog{{Realm: workbuddy.RealmCN}, {Realm: workbuddy.RealmGlobal}}
 		var wg sync.WaitGroup
 		for i := range entries {
-			wg.Go(func() { entries[i] = fetchWorkbuddyCatalogRealm(fetchCtx, entries[i].Realm, accounts) })
+			wg.Go(func() {
+				entries[i] = fetchWorkbuddyCatalogRealmWithPrev(fetchCtx, entries[i].Realm, accounts, prevLive[entries[i].Realm])
+			})
 		}
 		wg.Wait()
 		ttl := 5 * time.Minute
@@ -81,6 +97,15 @@ func (s *WorkbuddyOAuthService) GetModelCatalog(ctx context.Context, refresh boo
 }
 
 func fetchWorkbuddyCatalogRealm(ctx context.Context, realm string, accounts []Account) WorkbuddyModelCatalog {
+	return fetchWorkbuddyCatalogRealmWithPrev(ctx, realm, accounts, nil)
+}
+
+// fetchWorkbuddyCatalogRealmWithPrev 探测 realm 目录；全部失败时优先保留 prevModels
+// （上一次 Status=="live" 的真实目录副本），无上次 live 缓存才回退静态 FallbackModels。
+// 注：Status 保持 "unavailable" 而非新造 "stale" —— 前端 CreditModelsTab.vue 的
+// sourceLabels 只识别 live / no_account / unavailable 三个枚举，避免前端标签显示空白；
+// Status 非 live 也使 GetModelCatalog 继续采用 30s 短 TTL 快重试。
+func fetchWorkbuddyCatalogRealmWithPrev(ctx context.Context, realm string, accounts []Account, prevModels []workbuddy.ModelInfo) WorkbuddyModelCatalog {
 	entry := WorkbuddyModelCatalog{Realm: realm, Status: "no_account"}
 	for i := range accounts {
 		if ctx.Err() != nil {
@@ -101,6 +126,10 @@ func fetchWorkbuddyCatalogRealm(ctx context.Context, realm string, accounts []Ac
 			entry.Status, entry.Models = "live", models
 			return entry
 		}
+	}
+	if entry.Status == "unavailable" && len(prevModels) > 0 {
+		entry.Models = append([]workbuddy.ModelInfo(nil), prevModels...)
+		return entry
 	}
 	entry.Models = workbuddy.FallbackModels(realm)
 	return entry

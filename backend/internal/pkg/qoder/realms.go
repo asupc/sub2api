@@ -15,7 +15,10 @@ type RealmConfig struct {
 	Name string
 	// OpenAPI 业务域基址（纯 Bearer，无 COSY 签名）。
 	OpenAPI string
-	// Gateway 推理主选主机（intl 为 api3，备选见 GatewayFallbacks）。
+	// OpenAPIFallbacks 业务域回退候选（937aedb：插入主 OpenAPI 之后、
+	// center.qoder.sh 等通用回退之前；VPC 实例为空）。
+	OpenAPIFallbacks []string
+	// Gateway 推理主选主机（intl 0.6.12 起默认 https://api.qoder.sh，备选见 GatewayFallbacks）。
 	Gateway          string
 	GatewayFallbacks []string
 	Website          string
@@ -38,44 +41,47 @@ type RealmConfig struct {
 // RealmConfigs 双区配置（键 "cn" / "intl"）。
 var RealmConfigs = map[string]*RealmConfig{
 	"cn": {
-		Name:            "国内版 (China)",
-		OpenAPI:         "https://openapi.qoder.com.cn",
-		Gateway:         "https://gateway.qoder.com.cn",
-		Website:         "https://qoder.com.cn",
-		ClientID:        "1c5e33e1-364d-4ce6-b02c-acaa81274a5c",
-		RedirectURI:     "qoder-work-cn://",
-		Domain:          "qoder.com.cn",
-		UA:              "QoderWork/1.1.75",
-		SendClientID:    true,
-		SendRedirectURI: true,
-		NonceDashed:     true,
+		Name:             "国内版 (China)",
+		OpenAPI:          "https://openapi.qoder.com.cn",
+		OpenAPIFallbacks: []string{"https://gateway.qoder.com.cn"},
+		Gateway:          "https://gateway.qoder.com.cn",
+		Website:          "https://qoder.com.cn",
+		ClientID:         "1c5e33e1-364d-4ce6-b02c-acaa81274a5c",
+		RedirectURI:      "qoder-work-cn://",
+		Domain:           "qoder.com.cn",
+		UA:               "QoderWork/1.1.75",
+		SendClientID:     true,
+		SendRedirectURI:  true,
+		NonceDashed:      true,
 	},
 	"intl": {
 		Name:    "国际版 (Global)",
-		OpenAPI: "https://openapi.qoder.sh",
-		// 推理主机拆成两个集群——inference=api3、securityInference=api2；api1
-		// 已不在官方候选首位（本机实测也常年超时）。按官方端点缓存顺序对齐：
-		// api3 主、api2/api1 备（issue #61 时代的 api1 主选已过时）。
-		// QD_INTL_GATEWAY 可覆盖主选。
-		Gateway:         intlGateway(),
-		GatewayFallbacks: []string{"https://api2.qoder.sh", "https://api1.qoder.sh"},
-		Website:          "https://qoder.com",
-		ClientID:         "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
-		RedirectURI:      "qoder://aicoding.aicoding-agent/login-success",
-		Domain:           "qoder.com",
-		UA:               "Qoder/1.1.75",
-		SendClientID:     true,
-		SendRedirectURI:  false,
-		NonceDashed:      false,
+		OpenAPI: "https://api.qoder.sh",
+		// 桌面 0.6.12 worker global 站点表：openApiBaseUrl = api.qoder.sh，
+		// gatewayBaseUrl = api.qoder.sh/qsvr。旧 openapi.qoder.sh 与 api3/api2/api1
+		// 保留为回退，不再作为首选。QD_INTL_GATEWAY 可覆盖主选。
+		OpenAPIFallbacks: []string{"https://openapi.qoder.sh"},
+		Gateway:          intlGateway(),
+		GatewayFallbacks: []string{
+			"https://api3.qoder.sh", "https://api2.qoder.sh", "https://api1.qoder.sh",
+		},
+		Website:         "https://qoder.com",
+		ClientID:        "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
+		RedirectURI:     "qoder://aicoding.aicoding-agent/login-success",
+		Domain:          "qoder.com",
+		UA:              "Qoder/1.1.75",
+		SendClientID:    true,
+		SendRedirectURI: false,
+		NonceDashed:     false,
 	},
 }
 
-// intlGateway intl 推理主选（QD_INTL_GATEWAY 覆盖，默认 api3）。
+// intlGateway intl 推理主选（QD_INTL_GATEWAY 覆盖，默认 https://api.qoder.sh）。
 func intlGateway() string {
 	if v := strings.TrimSpace(os.Getenv("QD_INTL_GATEWAY")); v != "" {
 		return v
 	}
-	return "https://api3.qoder.sh"
+	return "https://api.qoder.sh"
 }
 
 // VPCConfig 企业 VPC 实例的三个官方主机（qoder_accounts.py parse_vpc_endpoint）。
@@ -164,6 +170,7 @@ func vpcRealmConfig(vpc *VPCConfig) *RealmConfig {
 	base.Website = vpc.Website
 	base.Domain = vpc.Domain
 	base.GatewayFallbacks = nil
+	base.OpenAPIFallbacks = nil
 	base.VPCInstance = vpc.Instance
 	return &base
 }
@@ -272,13 +279,13 @@ func GatewayCandidatesFor(realm, vpc string) ([]string, error) {
 // 在部分网络/时期不可达，表现为「活动列表拿不到 -> 签到无效」。这里给出候选顺序，
 // 调用方**只在连接失败或 404 时**换下一个（见 doJSONOpenAPI），业务错误不重试。
 //
-// 候选顺序（源 L935-954 逐条）：
+// 候选顺序（937aedb openapi_candidates）：
 //  1. env QD_{REALM}_OPENAPI（运维覆盖主基址）；
 //  2. 配置主基址（cfg.OpenAPI）；
-//  3. intl 专属回退 https://center.qoder.sh（0.4.3 客户端仍引用；实测 intl=200 /
-//     cn=401，故仅 intl 加入）——放在官网域名之前；
-//  4. https://openapi.{domain}；
-//  5. 官网 website。
+//  3. cfg.OpenAPIFallbacks（intl: openapi.qoder.sh；cn: gateway.qoder.com.cn）；
+//  4. intl 专属回退 https://center.qoder.sh（仅 intl 加入）——放在官网域名之前；
+//  5. https://openapi.{domain}；
+//  6. 官网 website。
 func OpenAPICandidates(realm string) []string {
 	out, _ := OpenAPICandidatesFor(realm, "")
 	return out
@@ -295,7 +302,7 @@ func OpenAPICandidatesFor(realm, vpc string) ([]string, error) {
 	if !ValidRealm(r) {
 		r = "cn"
 	}
-	out := make([]string, 0, 5)
+	out := make([]string, 0, 6)
 	if cfg.VPCInstance != "" {
 		base := strings.TrimRight(cfg.OpenAPI, "/")
 		if base != "" {
@@ -309,11 +316,13 @@ func OpenAPICandidatesFor(realm, vpc string) ([]string, error) {
 	if base := strings.TrimRight(cfg.OpenAPI, "/"); base != "" {
 		out = append(out, base)
 	}
-	extra := []string{}
-	if r == "intl" {
-		extra = append(extra, "https://center.qoder.sh")
+	tail := make([]string, 0, len(cfg.OpenAPIFallbacks)+3)
+	for _, host := range cfg.OpenAPIFallbacks {
+		tail = append(tail, strings.TrimRight(strings.TrimSpace(host), "/"))
 	}
-	tail := extra
+	if r == "intl" {
+		tail = append(tail, "https://center.qoder.sh")
+	}
 	if d := strings.TrimSpace(cfg.Domain); d != "" {
 		tail = append(tail, "https://openapi."+d)
 	}
@@ -374,6 +383,8 @@ const (
 		"?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
 	// ModelsPath 模型清单端点（qoder_proxy.py L241）。
 	ModelsPath = "/algo/api/v2/model/list?Encode=1"
+	// QueueFinishPath 排队租约释放端点（937aedb QUEUE_FINISH_PATH）。
+	QueueFinishPath = queueFinishPath
 )
 
 // CampaignRewardPath 单个活动的奖励查询端点（qoder_accounts.py L107）。

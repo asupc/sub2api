@@ -13,6 +13,7 @@ package service
 //（未配置时关闭）。
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/tidwall/gjson"
 )
 
 // errCCUpstreamStreamIdle 上游流 idle 超时（读循环据此与普通断流区分）。
@@ -55,6 +58,184 @@ func (s *OpenAIGatewayService) ccUpstreamStreamIdle(account *Account) time.Durat
 		return time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
 	}
 	return 0
+}
+
+// B9 按模型/档位覆盖 WorkBuddy 流空闲超时（panel 3cd9f52 model_idle_timeout_seconds）。
+//
+// 配置来源（仅 WorkBuddy 平台生效；其他平台直接回落原 ccUpstreamStreamIdle）：
+//  1. 账号 Extra["wb_model_idle_timeout_seconds"]：JSON map（map[string]any 或字符串编码的
+//     JSON map），如 {"claude-...":600,"deepseek...|high":120}；
+//  2. 全局环境变量 WB_MODEL_IDLE_TIMEOUT_SECONDS：JSON map 字符串为主，兼容
+//     "model:120,model|effort:600" 逗号分隔。
+//
+// 值合法范围 1..3600 秒（超界/非法项忽略）。两者按键合并时账号 Extra 优先；匹配优先级
+// model|effort > model（键与查询的 model/effort 均小写去空格）。
+const workbuddyModelIdleTimeoutExtraKey = "wb_model_idle_timeout_seconds"
+
+// ccUpstreamStreamIdleFor 包级版本：命中模型/档位覆盖则返回覆盖值，否则回落包级默认
+// ccUpstreamStreamIdle 口径（不含网关全局 StreamDataIntervalTimeout，供无 service 实例处用）。
+func ccUpstreamStreamIdleFor(account *Account, model, effort string) time.Duration {
+	if d, ok := workbuddyModelIdleOverride(account, model, effort); ok {
+		return d
+	}
+	return (&OpenAIGatewayService{}).ccUpstreamStreamIdle(account)
+}
+
+// ccUpstreamStreamIdleFor 方法版本：未命中模型/档位覆盖时完整回落 s.ccUpstreamStreamIdle
+// （保留 global 回落 StreamDataIntervalTimeout 等既有语义）。
+func (s *OpenAIGatewayService) ccUpstreamStreamIdleFor(account *Account, model, effort string) time.Duration {
+	if account != nil && account.Platform == PlatformWorkbuddy {
+		if d, ok := workbuddyModelIdleOverride(account, model, effort); ok {
+			return d
+		}
+	}
+	return s.ccUpstreamStreamIdle(account)
+}
+
+// ccUpstreamModelEffort 从最终出站 CC body 提取 model 与 effort（供 cc_pipeline 调用点一行接入）。
+func ccUpstreamModelEffort(body []byte) (string, string) {
+	if len(body) == 0 {
+		return "", ""
+	}
+	model := gjson.GetBytes(body, "model").String()
+	effort := gjson.GetBytes(body, "reasoning_effort").String()
+	if strings.TrimSpace(effort) == "" {
+		effort = gjson.GetBytes(body, "reasoningEffort").String()
+	}
+	return model, effort
+}
+
+func workbuddyModelIdleOverride(account *Account, model, effort string) (time.Duration, bool) {
+	if account == nil || account.Platform != PlatformWorkbuddy {
+		return 0, false
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return 0, false
+	}
+	e := strings.ToLower(strings.TrimSpace(effort))
+	overrides := workbuddyModelIdleOverrideMap(account)
+	if e != "" {
+		if d, ok := overrides[m+"|"+e]; ok {
+			return d, true
+		}
+	}
+	if d, ok := overrides[m]; ok {
+		return d, true
+	}
+	return 0, false
+}
+
+func workbuddyModelIdleOverrideMap(account *Account) map[string]time.Duration {
+	out := map[string]time.Duration{}
+	merge := func(m map[string]time.Duration) {
+		for k, d := range m {
+			out[k] = d
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("WB_MODEL_IDLE_TIMEOUT_SECONDS")); raw != "" {
+		merge(parseWorkbuddyModelIdleMapString(raw))
+	}
+	if account != nil && account.Extra != nil {
+		switch v := account.Extra[workbuddyModelIdleTimeoutExtraKey].(type) {
+		case map[string]any:
+			merge(parseWorkbuddyModelIdleAnyMap(v))
+		case map[string]int:
+			generic := make(map[string]any, len(v))
+			for k, n := range v {
+				generic[k] = n
+			}
+			merge(parseWorkbuddyModelIdleAnyMap(generic))
+		case string:
+			merge(parseWorkbuddyModelIdleMapString(v))
+		}
+	}
+	return out
+}
+
+func parseWorkbuddyModelIdleMapString(raw string) map[string]time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var m map[string]any
+	if strings.HasPrefix(trimmed, "{") {
+		if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+			return nil
+		}
+		return parseWorkbuddyModelIdleAnyMap(m)
+	}
+	// 兼容逗号分隔 "model:secs,model|effort:secs"。
+	for _, part := range strings.Split(trimmed, ",") {
+		kv := strings.SplitN(part, ":", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		if m == nil {
+			m = map[string]any{}
+		}
+		m[kv[0]] = strings.TrimSpace(kv[1])
+	}
+	return parseWorkbuddyModelIdleAnyMap(m)
+}
+
+func parseWorkbuddyModelIdleAnyMap(m map[string]any) map[string]time.Duration {
+	out := map[string]time.Duration{}
+	for k, v := range m {
+		nk := normalizeWorkbuddyIdleKey(k)
+		secs, ok := workbuddyIdleSecondsValue(v)
+		if nk == "" || !ok || secs < 1 || secs > 3600 {
+			continue
+		}
+		out[nk] = time.Duration(secs) * time.Second
+	}
+	return out
+}
+
+func normalizeWorkbuddyIdleKey(k string) string {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(k)), "|")
+	if parts[0] == "" {
+		return ""
+	}
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	if len(parts) > 2 || (len(parts) == 2 && parts[1] == "") {
+		return strings.TrimSpace(parts[0])
+	}
+	return strings.Join(parts, "|")
+}
+
+func workbuddyIdleSecondsValue(v any) (int, bool) {
+	var f float64
+	switch n := v.(type) {
+	case float64:
+		f = n
+	case float32:
+		f = float64(n)
+	case int:
+		f = float64(n)
+	case int64:
+		f = float64(n)
+	case json.Number:
+		p, err := n.Float64()
+		if err != nil {
+			return 0, false
+		}
+		f = p
+	case string:
+		p, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		if err != nil {
+			return 0, false
+		}
+		f = p
+	default:
+		return 0, false
+	}
+	if f != float64(int(f)) {
+		return 0, false
+	}
+	return int(f), true
 }
 
 // ccUpstreamIdleBody 在底层 read closer 上按「上次成功读取」计 idle。

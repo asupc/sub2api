@@ -135,6 +135,10 @@ func TestNewCosySessionGolden(t *testing.T) {
 	orig := randomReader
 	randomReader = &detReader{}
 	defer func() { randomReader = orig }()
+	// 黄金向量按 1.1.75 版本字面量固化；生产默认已升级到 1.2.2-hotfix.2。
+	origVer := COSYVersion
+	COSYVersion = "1.1.75"
+	defer func() { COSYVersion = origVer }()
 
 	s, err := NewCosySession(goldIdentity())
 	if err != nil {
@@ -188,33 +192,38 @@ func TestCosySessionHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCosySession: %v", err)
 	}
+	// 默认 app 档案 SSE 头表（0.6.12 worker）
+	t.Setenv("QD_COSY_PROFILE", "")
+	t.Setenv("QD_COSY_CLIENTTYPE", "")
 	h := s.Headers(goldBody, "https://api1.qoder.sh"+ModelsPath, "qfmodel", true, "")
 	checks := map[string]string{
-		"cosy-data-policy":     "agree",
-		"content-type":         "application/json",
-		"cosy-business-product": "cli",
-		"cosy-business-type":   "agent",
-		"cosy-scene":           "assistant",
-		"cosy-clienttype":      "5",
-		"cosy-user":            goldUID,
-		"cosy-key":             s.CosyKey,
-		"accept":               "text/event-stream",
-		"cosy-clientip":        "169.254.198.161",
-		"accept-encoding":      "identity",
-		"cosy-version":         "1.1.75",
-		"cosy-machineid":       s.MachineID,
-		"cosy-machinetoken":    s.MachineToken,
-		"cosy-machinetype":     s.MachineType,
-		"login-version":        "v2",
-		"user-agent":           "undici",
-		"cache-control":        "no-cache",
-		"x-model-key":          "qfmodel",
-		"x-model-source":       "system",
+		"cosy-data-policy":      "disagree",
+		"content-type":          "application/json",
+		"cosy-business-product": "app",
+		"cosy-business-type":    "agent",
+		"cosy-scene":            "app",
+		"cosy-clienttype":       "10",
+		"cosy-user":             goldUID,
+		"cosy-key":              s.CosyKey,
+		"accept":                "text/event-stream",
+		"accept-encoding":       "identity",
+		"cosy-version":          "1.2.2-hotfix.2",
+		"cosy-machineid":        s.MachineID,
+		"cosy-machinetoken":     s.MachineToken,
+		"cosy-machinetype":      s.MachineType,
+		"login-version":         "v2",
+		"user-agent":            "undici",
+		"cache-control":         "no-cache",
+		"x-model-key":           "qfmodel",
+		"x-model-source":        "system",
 	}
 	for k, want := range checks {
 		if got := h.Get(k); got != want {
 			t.Fatalf("header %s = %q, want %q", k, got, want)
 		}
+	}
+	if h.Get("cosy-clientip") != "" || h.Get("cosy-machinecode") != "" {
+		t.Fatalf("app sse must not carry clientip or empty machinecode: %v", h)
 	}
 	if auth := h.Get("authorization"); !strings.HasPrefix(auth, "Bearer COSY.") {
 		t.Fatalf("authorization = %q", auth)
@@ -222,10 +231,16 @@ func TestCosySessionHeaders(t *testing.T) {
 	if h.Get("cosy-date") == "" {
 		t.Fatal("cosy-date empty")
 	}
-	// 非 SSE + 无 model key
+	// 非 SSE + 无 model key：app cosyHeaders 形态
 	h2 := s.Headers(goldBody, "https://api1.qoder.sh"+ModelsPath, "", false, "application/json")
 	if h2.Get("cache-control") != "" {
 		t.Fatal("non-sse request must not carry cache-control")
+	}
+	if h2.Get("cosy-clientip") != s.MachineID || h2.Get("cosy-machinetoken") != s.MachineID || h2.Get("cosy-machinetype") != "5" {
+		t.Fatalf("app non-sse machine headers: %v", h2)
+	}
+	if h2.Get("x-model-key") != "" || h2.Get("x-model-source") != "" {
+		t.Fatal("empty modelKey must not carry x-model-key/source")
 	}
 	// issue #64 对齐官方形态：machineos 所有请求都带，machinehostname 仅 SSE。
 	if h2.Get("cosy-machineos") != cosyMachineOS() {
@@ -233,6 +248,23 @@ func TestCosySessionHeaders(t *testing.T) {
 	}
 	if h2.Get("cosy-machinehostname") != "" {
 		t.Fatal("non-sse request must not carry cosy-machinehostname")
+	}
+
+	// QD_COSY_PROFILE=cli 回退旧 CLI 头表（clienttype=5、data-policy=agree、clientip 固定），版本仍新。
+	t.Setenv("QD_COSY_PROFILE", "cli")
+	hc := s.Headers(goldBody, "https://api1.qoder.sh"+ModelsPath, "qfmodel", true, "")
+	if hc.Get("cosy-data-policy") != "agree" || hc.Get("cosy-business-product") != "cli" ||
+		hc.Get("cosy-scene") != "assistant" || hc.Get("cosy-clienttype") != "5" ||
+		hc.Get("cosy-clientip") != "169.254.198.161" || hc.Get("cosy-machinetoken") != s.MachineToken {
+		t.Fatalf("cli profile headers: %v", hc)
+	}
+	if hc.Get("cosy-version") != "1.2.2-hotfix.2" {
+		t.Fatalf("cli profile version must stay COSYVersion: %q", hc.Get("cosy-version"))
+	}
+	// QD_COSY_CLIENTTYPE 覆盖
+	t.Setenv("QD_COSY_CLIENTTYPE", "9")
+	if got := s.Headers(goldBody, "https://api1.qoder.sh"+ModelsPath, "", false, "").Get("cosy-clienttype"); got != "9" {
+		t.Fatalf("QD_COSY_CLIENTTYPE override = %q", got)
 	}
 	if h2.Get("x-model-key") != "" || h2.Get("x-model-source") != "" {
 		t.Fatal("model headers must be omitted without model key")
@@ -338,7 +370,7 @@ func TestBearerBase64RoundTrip(t *testing.T) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatalf("payload JSON: %v", err)
 	}
-	if m["cosyVersion"] != "1.1.75" || m["version"] != "v1" || m["ideVersion"] != "" {
+	if m["cosyVersion"] != "1.2.2-hotfix.2" || m["version"] != "v1" || m["ideVersion"] != "" {
 		t.Fatalf("payload fields: %v", m)
 	}
 	if m["info"] != s.Info {

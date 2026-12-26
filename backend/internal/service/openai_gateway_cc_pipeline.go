@@ -281,7 +281,10 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	}
 	// trae：请求体改写为 llm_utils_chat 形态（三条 raw CC 路径共用出站点，
 	// 在此收敛可同时覆盖 CC / Responses / Anthropic 入站）。
+	var traeRawBody []byte
 	if account.Platform == PlatformTrae {
+		// 留存改写前的 OpenAI 原始体供 agent v3 回退通道组装 body（issue #347）。
+		traeRawBody = body
 		var traeErr error
 		body, traeErr = applyTraeChatBody(account, body)
 		if traeErr != nil {
@@ -425,6 +428,10 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		// qoder：主选网关主机传输失败/瞬时故障时换候选主机重试一次
 		//（COSY 签名只覆盖 path，换主机签名依旧有效）。
 		resp, err = s.sendQoderChat(ctx, account, upstreamReq, body, proxyURL)
+	} else if account.Platform == PlatformTrae {
+		// trae：仅 CN 变体在偏好窗口或 403 access_rejected 时回退 agent v3；
+		// 其余情形内部仍原样调用 s.doOpenAIUpstream(upstreamReq, proxyURL, account)。
+		resp, err = s.sendTraeUpstreamWithAgentV3(upstreamReq, proxyURL, account, body, traeRawBody)
 	} else {
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	}
@@ -440,7 +447,8 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// 上游字节 idle 超时：读循环没有读超时，上游静默卡死会把请求挂到客户端断开
 	// （workbuddy2api-panel ab1ded7）。包在最内层，平台响应转换（trae/qoder/workbuddy）
 	// 的读取也受保护；0 表示关闭。
-	if idle := s.ccUpstreamStreamIdle(account); idle > 0 {
+	wbModel, wbEffort := ccUpstreamModelEffort(body)
+	if idle := s.ccUpstreamStreamIdleFor(account, wbModel, wbEffort); idle > 0 {
 		resp.Body = newCCUpstreamIdleBody(resp.Body, idle)
 	}
 	// trae：上游响应恒为 SOLO 私有 SSE，在交回调用方前转换为下游期望的形态

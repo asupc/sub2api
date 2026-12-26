@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,12 +87,14 @@ func applyTraeChatBody(account *Account, body []byte) ([]byte, error) {
 	if jwt := strings.TrimSpace(creds.JWT); jwt != "" {
 		go trae.EnsureCatalog(context.Background(), nil, variant.Region(), jwt)
 	}
-	return trae.PrepareLLMChatBody(body, variant, trae.DefaultModel, creds.UID, creds.DeviceID, creds.MachineID), nil
+	prepared := trae.PrepareLLMChatBody(body, variant, trae.DefaultModel, creds.UID, creds.DeviceID, creds.MachineID)
+	return injectTraeReasoningEffortLevel(prepared, account), nil
 }
 
 // applyTraeChatHeaders 删净 sendCCUpstreamRequest 已设置的默认头（Bearer
-// Authorization、白名单透传头、默认 UA）后注入 Cloud-IDE-JWT 头族。调用点位于
-// 账号级 header 覆写之前，运营覆写仍拥有最高优先级。
+// Authorization、白名单透传头、默认 UA）后注入 llm_utils_chat 对齐头族（源 d1284846
+// send_llm_chat / buildTraeHeaders：三通道 JWT、stable_cn、Trae/<ver> UA、identity
+// 编码与 71 字符 trace 链）。调用点位于账号级 header 覆写之前，运营覆写仍拥有最高优先级。
 func applyTraeChatHeaders(header http.Header, account *Account) error {
 	creds, err := traeAccountCredentials(account)
 	if err != nil {
@@ -100,12 +103,35 @@ func applyTraeChatHeaders(header http.Header, account *Account) error {
 	for key := range header {
 		header.Del(key)
 	}
+	for key, value := range trae.LLMChatStaticHeaders() {
+		header.Set(key, value)
+	}
 	header.Set("Content-Type", "application/json")
 	// 上游只支持流式；stream:false 由 wrapTraeChatResponse 本地聚合。
 	header.Set("Accept", "text/event-stream")
+	header.Set("Accept-Encoding", "identity")
+	ideVersion := trae.LLMChatIDEVersion()
+	ideVersionCode := trae.LLMChatIDEVersionCode()
+	header.Set("User-Agent", "Trae/"+ideVersion)
 	header.Set("Authorization", trae.AuthorizationHeader(creds.JWT))
-	header.Set("User-Agent", trae.UserAgent())
+	header.Set("X-Ide-Token", creds.JWT)
+	header.Set("X-Cloudide-Token", creds.JWT)
+	header.Set("X-Uid", creds.UID)
+	header.Set("X-App-Version-Code", ideVersionCode)
+	header.Set("X-Ide-Version", ideVersion)
+	header.Set("X-Ide-Version-Code", ideVersionCode)
+	header.Set("App-Version", ideVersion)
 	header.Set("X-Device-Id", creds.DeviceID)
+	header.Set("X-Machine-Id", creds.MachineID)
+	// trace_id 为 W3C 形态 "00-<32hex>-<32hex>-01"（71 字符）；源 x-custom-trace-id
+	// 直接切前 16 字符（含 "00-" 前缀），不要改成纯 hex。
+	traceID := "00-" + trae.RandomHex(16) + "-" + trae.RandomHex(16) + "-01"
+	requestID := "req_" + trae.RandomHex(16)
+	header.Set("X-Custom-Trace-Id", traceID[:16])
+	header.Set("X-Flow-Traceparent", "04-"+traceID[3:35]+"-"+trae.RandomHex(16)+"-01")
+	header.Set("X-Tt-Trace-Id", traceID)
+	header.Set("X-Request-Id", requestID)
+	header.Set("X-Trae-Request-Id", requestID)
 	header.Set("X-Market-User-Id", creds.UID)
 	return nil
 }
@@ -248,6 +274,9 @@ const (
 	traeErrClient
 	traeErrServer
 	traeErrBusiness
+	// traeErrAccessRejected 端点级拒绝（403 access_rejected / code 4011，issue #347）：
+	// 账号本身没坏，不冷却、不罚号、不永久禁用；对外 403 permission_error 不可重试。
+	traeErrAccessRejected
 )
 
 // 会话作废标记（与 WorkBuddy 共用同一常量来源）；命中即 SessionDead（永久）。
@@ -262,10 +291,22 @@ func containsTraeSessionDeadMarker(text string) bool {
 	return false
 }
 
+var traeAccessRejectedCodeRe = regexp.MustCompile(`"code"\s*:\s*4011`)
+
+// isTraeAccessRejected 端点级拒绝判据（源 pool.rs is_access_rejected：小写包含
+// access_rejected 或 "code":4011；额外兼容 JSON 冒号后空白）。
+func isTraeAccessRejected(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "access_rejected") || traeAccessRejectedCodeRe.MatchString(lower)
+}
+
 // classifyTraeErrKind 按 SOLO 业务码 + 文案分类（pool.rs classify_solo 同序）。
 func classifyTraeErrKind(code int64, message string) traeErrKind {
 	if containsTraeSessionDeadMarker(message) {
 		return traeErrSessionDead
+	}
+	if code == 4011 || isTraeAccessRejected(message) {
+		return traeErrAccessRejected
 	}
 	lower := strings.ToLower(message)
 	if code == 1001 || code == 20101 || strings.Contains(lower, "token expired") ||
@@ -317,6 +358,9 @@ func classifyTraeHTTPErrKind(status int, body string) traeErrKind {
 	if containsTraeSessionDeadMarker(body) {
 		return traeErrSessionDead
 	}
+	if status == http.StatusForbidden && isTraeAccessRejected(body) {
+		return traeErrAccessRejected
+	}
 	switch {
 	case status == 401 || status == 403:
 		return traeErrAuthRejected
@@ -340,7 +384,7 @@ func traeKindStatus(kind traeErrKind, code int64) int {
 	case traeErrSessionDead, traeErrAuthExpired, traeErrAuthRejected,
 		traeErrPlanLimit, traeErrSoftRate, traeErrBusiness:
 		return http.StatusTooManyRequests
-	case traeErrPlanLimitModel:
+	case traeErrPlanLimitModel, traeErrAccessRejected:
 		return http.StatusForbidden
 	case traeErrServer:
 		return http.StatusBadGateway
@@ -375,6 +419,8 @@ func traeKindCode(kind traeErrKind) string {
 		return "trae_upstream_400_bad_request"
 	case traeErrNotFound:
 		return "trae_upstream_not_found"
+	case traeErrAccessRejected:
+		return "AccessRejected"
 	case traeErrClient:
 		return "trae_upstream_client_error"
 	case traeErrNone:
@@ -388,7 +434,7 @@ func traeKindCode(kind traeErrKind) string {
 //   - SessionDead → status=error（需重新登录/导入凭据），永久停调度；
 //   - PlanLimit → 12h 限流冷却；SoftRate/AuthExpired/AuthRejected/NotFound → 60s；
 //   - Business → 300s；Client/Server → 600s；
-//   - BadRequest/ToolHistory/None → 不冷却。
+//   - BadRequest/ToolHistory/AccessRejected/PlanLimitModel/None → 不冷却（AccessRejected 不罚号）。
 func (s *OpenAIGatewayService) applyTraeErrorMessagePolicy(ctx context.Context, account *Account, kind traeErrKind) {
 	if s == nil || s.accountRepo == nil || account == nil {
 		return
@@ -441,8 +487,17 @@ func traeHTTPErrorKind(status int, body string) (traeErrKind, int64) {
 	if msg == "" {
 		msg = strings.TrimSpace(gjson.Get(body, "msg").String())
 	}
+	// HTTP 路径对齐源 classify_http：仅 status==403 且 body 命中标记或 code==4011 判
+	// AccessRejected（避免合并错误文案里残留 access_rejected 字样把其它状态误判）。
+	if status == http.StatusForbidden && isTraeAccessRejected(body) {
+		return traeErrAccessRejected, code
+	}
 	if code != 0 {
-		return classifyTraeErrKind(code, msg), code
+		kind := classifyTraeErrKind(code, msg)
+		if kind == traeErrAccessRejected && code != 4011 {
+			return classifyTraeHTTPErrKind(status, body), code
+		}
+		return kind, code
 	}
 	return classifyTraeHTTPErrKind(status, body), 0
 }
@@ -466,6 +521,21 @@ func (s *OpenAIGatewayService) handleTraeUpstreamHTTPError(
 		return false, nil
 	}
 	s.applyTraeErrorMessagePolicy(ctx, account, kind)
+	if kind == traeErrAccessRejected {
+		// 端点级拒绝（issue #347）：非账号凭据问题，对外 403 permission_error、
+		// RequestScoped 不换号不重试；0 冷却已由 applyTraeErrorMessagePolicy 保证。
+		msg := strings.TrimSpace(upstreamMsg)
+		if msg == "" {
+			msg = strings.TrimSpace(string(respBody))
+		}
+		if msg == "" {
+			msg = "上游拒绝了该请求（access_rejected）：请求被端点级拦截，非账号凭据问题"
+		}
+		return true, markCCPlatformError(c, &CCPlatformError{
+			Status: http.StatusForbidden, Type: "permission_error",
+			Code: traeKindCode(kind), Message: msg, RequestScoped: true,
+		})
+	}
 	if status == http.StatusBadRequest {
 		msg := strings.TrimSpace(upstreamMsg)
 		if msg == "" {
@@ -601,6 +671,8 @@ func markTraeStreamErrorForOps(c *gin.Context, account *Account, upstreamErr *tr
 		errType = "insufficient_quota"
 	case kind == traeErrSessionDead || kind == traeErrAuthExpired || kind == traeErrAuthRejected || status == http.StatusUnauthorized:
 		errType = "authentication_error"
+	case kind == traeErrAccessRejected:
+		errType = "permission_error"
 	case status == http.StatusBadRequest:
 		errType = "invalid_request_error"
 	case status == http.StatusTooManyRequests:

@@ -437,7 +437,9 @@ func TestWorkbuddyRefreshDoesNotReplayOrPauseOnAmbiguousFailure(t *testing.T) {
 		persistErr   error
 		calls        int
 	}{
-		{name: "bare 401", reason: "WORKBUDDY_OAUTH_REFRESH_FAILED", status: http.StatusUnauthorized, calls: 2},
+		// O2 起裸 HTTP 401/403 归吊销/拒绝类（见 TestWorkbuddyRefreshBare401RejectedAndBackoff），
+		// 非 401/403 的 HTTP 408 超时仍属不确定结果：重放一次且不改账号状态。
+		{name: "http 408 timeout", reason: "WORKBUDDY_OAUTH_REFRESH_FAILED", status: http.StatusRequestTimeout, calls: 2},
 		{name: "lease unavailable", reason: "WORKBUDDY_OAUTH_REFRESH_UNAVAILABLE", leaseErr: errors.New("redis down")},
 		{name: "persist failed", reason: "WORKBUDDY_OAUTH_PERSIST_FAILED", status: http.StatusOK, persistErr: errors.New("database down"), calls: 1},
 	} {
@@ -644,4 +646,196 @@ func TestWorkbuddyQueryQuota_NoRecoveryForUnrelatedErrors(t *testing.T) {
 	_, err := svc.QueryWorkbuddyQuota(context.Background(), 42)
 	require.NoError(t, err)
 	require.Empty(t, repo.clearErrors, "非 wb_no_credit 的错误不得被余额恢复逻辑误清")
+}
+
+// ---------------------------------------------------------------------------
+// O2 作废 rt 退避台账 与 B3 目录失败保留上次 live 快照（2026-12-26 移植）。
+// ---------------------------------------------------------------------------
+
+func TestWorkbuddyRTRejectBackoffLifecycle(t *testing.T) {
+	account := wbWorkbuddyAccount()
+	repo := &wbRefreshRepo{wbRepoRecorder: &wbRepoRecorder{account: account}}
+	svc := NewWorkbuddyOAuthService(repo, nil)
+	refresher := svc.refresher
+
+	upstreamCalls := 0
+	stubRejected := true
+	wbStubClientFactory(t, func(r *http.Request) (*http.Response, error) {
+		upstreamCalls++
+		if stubRejected {
+			resp := wbJSONResponse(http.StatusUnauthorized, `<html>401 Authorization Required</html>`)
+			resp.Header.Set("WWW-Authenticate", `Bearer realm="wb", error="invalid_token"`)
+			return resp, nil
+		}
+		return wbJSONResponse(http.StatusOK, `{"code":0,"data":{"accessToken":"fresh-at","refreshToken":"fresh-rt","expiresIn":5184000}}`), nil
+	})
+
+	// 1. 自动后台刷新首次被拒（裸 401 + WWW-Authenticate）→ 返回拒绝错误并记录 6h 退避指纹。
+	_, err := refresher.Refresh(context.Background(), account)
+	var rej *workbuddy.RefreshTokenRejectedError
+	require.ErrorAs(t, err, &rej)
+	require.Equal(t, 401, rej.Code)
+	require.Contains(t, rej.Error(), "WWW-Authenticate", "401 诊断应带 WWW-Authenticate")
+	require.Equal(t, 1, upstreamCalls)
+	require.True(t, workbuddyRTBackoffActive(account, "old-refresh", time.Now()))
+	require.NotEmpty(t, repo.updateExtras, "退避记录应持久化到 Extra")
+
+	// 2. 同一枚 rt 在退避窗口内再走自动刷新 → 拿到锁后、发请求前跳过，不触网、不清 access_token。
+	_, err = refresher.Refresh(context.Background(), account)
+	require.ErrorIs(t, err, ErrWorkbuddyRTBackoffActive)
+	require.ErrorIs(t, err, errRefreshSkipped, "包装为 errRefreshSkipped 以便后台链按跳过而非失败计数")
+	require.Equal(t, 1, upstreamCalls, "退避期内自动链路不得再发上游请求")
+	require.Equal(t, "old-access", account.GetCredential("access_token"))
+
+	// 3. 手动（force）链路不受退避拦截，成功后清除退避记录。
+	stubRejected = false
+	merged, err := refresher.Refresh(withWorkbuddyForcedRefresh(context.Background()), account)
+	require.NoError(t, err)
+	require.Equal(t, "fresh-at", merged["access_token"])
+	require.Equal(t, 2, upstreamCalls)
+	require.False(t, workbuddyRTBackoffActive(account, "fresh-rt", time.Now()))
+	_, stillInExtra := account.Extra[workbuddyRTRejectBackoffExtraKey]
+	require.False(t, stillInExtra, "刷新成功后应清除 Extra 退避键")
+
+	// 4. 退避期内换了新 rt（重授权）→ 指纹不同自动放行。
+	svc.setWorkbuddyRTBackoff(context.Background(), account, "old-refresh")
+	account.Credentials["refresh_token"] = "rotated-by-relogin"
+	require.False(t, workbuddyRTBackoffActive(account, "rotated-by-relogin", time.Now()))
+	_, err = refresher.Refresh(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, 3, upstreamCalls)
+
+	// 5. 退避到期 → 自动放行。
+	account.Credentials["refresh_token"] = "rt-after-expiry"
+	account.Extra[workbuddyRTRejectBackoffExtraKey] = map[string]any{
+		"fp":    workbuddyRTFingerprint("rt-after-expiry"),
+		"until": time.Now().Add(-time.Minute).Unix(),
+	}
+	_, err = refresher.Refresh(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, 4, upstreamCalls)
+}
+
+func TestWorkbuddyRTBackoffInBackgroundCoordinatorChain(t *testing.T) {
+	account := wbWorkbuddyAccount()
+	account.Credentials["expires_at"] = time.Now().Add(-time.Minute).Unix()
+	account.Extra[workbuddyRTRejectBackoffExtraKey] = map[string]any{
+		"fp":    workbuddyRTFingerprint(account.GetCredential("refresh_token")),
+		"until": time.Now().Add(time.Hour).Unix(),
+	}
+	repo := &wbRefreshRepo{wbRepoRecorder: &wbRepoRecorder{account: account}}
+	svc := wbOAuthForRefresh(repo, &wbRefreshCache{})
+	calls := 0
+	wbStubClientFactory(t, func(r *http.Request) (*http.Response, error) {
+		calls++
+		return wbJSONResponse(http.StatusOK, `{"code":0,"data":{"accessToken":"should-not-reach","refreshToken":"rt-x"}}`), nil
+	})
+	background := &TokenRefreshService{accountRepo: repo, refreshAPI: svc.refreshAPI, refreshPolicy: DefaultBackgroundRefreshPolicy()}
+	background.SetWorkbuddyOAuthService(svc)
+
+	// 自动后台 refresher 链路（非 force）：退避命中 → 跳过标识，零上游调用，无账号错误写入。
+	err := background.refreshWithRetry(context.Background(), snapshotOAuthRefreshAccount(account), svc.refresher, svc.refresher, 0)
+	require.ErrorIs(t, err, ErrWorkbuddyRTBackoffActive)
+	require.ErrorIs(t, err, errRefreshSkipped)
+	require.Zero(t, calls, "后台自动刷新退避期内不应触达上游")
+	require.Empty(t, repo.setErrors, "跳过不得标记账号 revoked/error")
+	require.Empty(t, repo.updateCreds)
+
+	// 手动 RefreshAccountToken：清除退避并正常尝试上游。
+	_, err = svc.RefreshAccountToken(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	require.Equal(t, "should-not-reach", repo.account.GetCredential("access_token"))
+	_, exists := repo.account.Extra[workbuddyRTRejectBackoffExtraKey]
+	require.False(t, exists)
+}
+
+func TestWorkbuddyRefreshBare401RejectedAndBackoff(t *testing.T) {
+	wbStubClientFactory(t, func(r *http.Request) (*http.Response, error) {
+		resp := wbJSONResponse(http.StatusUnauthorized, `{"error":"unauthorized"}`)
+		resp.Header.Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		return resp, nil
+	})
+	account := wbWorkbuddyAccount()
+	repo := &wbRefreshRepo{wbRepoRecorder: &wbRepoRecorder{account: account}}
+	svc := wbOAuthForRefresh(repo, &wbRefreshCache{})
+	_, err := svc.RefreshAccountToken(context.Background(), account)
+	require.Equal(t, "WORKBUDDY_OAUTH_REFRESH_REJECTED", infraerrors.Reason(err))
+	require.Equal(t, []string{WorkbuddyRefreshRevokedReason}, repo.setErrors)
+	require.NotEmpty(t, repo.updateExtras)
+	require.False(t, repo.updateCreds != nil && len(repo.updateCreds) > 0, "被拒刷新不得写凭据")
+}
+
+func wbCatalogDeadProxyAccount(realm string) Account {
+	a := wbWorkbuddyAccount()
+	pid := int64(77)
+	a.ProxyID = &pid
+	a.Proxy = &Proxy{Protocol: "http", Host: "127.0.0.1", Port: 1}
+	a.Credentials["realm"] = realm
+	if realm == workbuddy.RealmGlobal {
+		a.Credentials["domain"] = "www.workbuddy.ai"
+	} else {
+		a.Credentials["domain"] = ""
+	}
+	return *a
+}
+
+func TestFetchWorkbuddyCatalogRealmPreservesLastLive(t *testing.T) {
+	t.Setenv("WB_CN_CHAT_BASE", "http://127.0.0.1:1")
+	prev := []workbuddy.ModelInfo{
+		{ID: "prev-live-only-model", Display: "Previous Live Model"},
+		{ID: "prev-second", Display: "Second"},
+	}
+	acc := wbCatalogDeadProxyAccount(workbuddy.RealmCN)
+	// 连接 127.0.0.1:1 代理立即拒绝 → 本轮刷新失败，应保留上次 live 目录而非静态表。
+	entry := fetchWorkbuddyCatalogRealmWithPrev(context.Background(), workbuddy.RealmCN, []Account{acc}, prev)
+	require.Equal(t, "unavailable", entry.Status, "Status 保持前端已识别枚举值")
+	require.Equal(t, prev, entry.Models)
+
+	// 返回副本，修改返回切片不影响原缓存切片。
+	entry.Models[0].ID = "mutated"
+	require.Equal(t, "prev-live-only-model", prev[0].ID)
+
+	// 无上次 live 缓存 → 回退静态兜底表。
+	fallback := fetchWorkbuddyCatalogRealmWithPrev(context.Background(), workbuddy.RealmCN, []Account{acc}, nil)
+	require.Equal(t, "unavailable", fallback.Status)
+	require.Equal(t, workbuddy.FallbackModels(workbuddy.RealmCN), fallback.Models)
+
+	// 无可用账号（非刷新失败而是无号）→ 维持 no_account 静态展示。
+	paused := acc
+	paused.Status = StatusDisabled
+	noAcc := fetchWorkbuddyCatalogRealmWithPrev(context.Background(), workbuddy.RealmCN, []Account{paused}, prev)
+	require.Equal(t, "no_account", noAcc.Status)
+	require.Equal(t, workbuddy.FallbackModels(workbuddy.RealmCN), noAcc.Models)
+}
+
+func TestGetModelCatalogPreservesLiveSnapshotOnFailedRefresh(t *testing.T) {
+	t.Setenv("WB_CN_CHAT_BASE", "http://127.0.0.1:1")
+	prevCN := []workbuddy.ModelInfo{{ID: "cached-cn-live", Display: "Cached CN"}}
+	cnAcc := wbCatalogDeadProxyAccount(workbuddy.RealmCN)
+	repo := &wbRepoRecorder{platformList: []Account{cnAcc}}
+	svc := NewWorkbuddyOAuthService(repo, nil)
+	// 预置上一次 live 缓存但已过期，强制触发后台刷新路径。
+	svc.modelCatalog.entries = []WorkbuddyModelCatalog{
+		{Realm: workbuddy.RealmCN, Status: "live", Models: prevCN},
+		{Realm: workbuddy.RealmGlobal, Status: "unavailable", Models: workbuddy.FallbackModels(workbuddy.RealmGlobal)},
+	}
+	svc.modelCatalog.expires = time.Now().Add(-time.Minute)
+
+	entries, err := svc.GetModelCatalog(context.Background(), true)
+	require.NoError(t, err)
+	var cnEntry WorkbuddyModelCatalog
+	for _, e := range entries {
+		if e.Realm == workbuddy.RealmCN {
+			cnEntry = e
+		}
+	}
+	require.Equal(t, "unavailable", cnEntry.Status)
+	require.Equal(t, prevCN, cnEntry.Models)
+	// 缓存 TTL 为 30s 短重试（非 5min 长缓存）。
+	svc.modelCatalog.mu.Lock()
+	rem := time.Until(svc.modelCatalog.expires)
+	svc.modelCatalog.mu.Unlock()
+	require.Greater(t, rem, 0*time.Second)
+	require.Less(t, rem, 2*time.Minute)
 }

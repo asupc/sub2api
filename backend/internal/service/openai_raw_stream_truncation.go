@@ -36,10 +36,21 @@ type openAIRawStreamTerminalState struct {
 	sawDone         bool
 	sawUsage        bool
 	sawFinishReason bool
+	// wbGuard 仅在 WorkBuddy 流模式下非 nil；异常 finish_reason 或流尾工具参数不完整时
+	// 令 Terminated() 返回 false，让 WorkBuddy 流走截断/失败收尾而非伪成功。
+	wbGuard *workbuddyStreamGuard
 }
 
 // ObserveDataLine 从单行 SSE `data:` 载荷中提取终止信号。payload 需已 TrimSpace。
+// 注意：scanCCStream 只对 WorkBuddy 流（workbuddyStream==true）调用本方法处理非 [DONE]
+// 载荷；非 WorkBuddy 的 raw CC 直转路径请调用 observeDataLine(payload, false) 保持原口径。
 func (t *openAIRawStreamTerminalState) ObserveDataLine(payload string) {
+	t.observeDataLine(payload, true)
+}
+
+// observeDataLine 按平台门控提取终止信号：仅 workbuddy=true 时启用异常 finish_reason
+// 与流尾工具参数完整性守卫，其他平台行为完全不变。
+func (t *openAIRawStreamTerminalState) observeDataLine(payload string, workbuddy bool) {
 	if t == nil {
 		return
 	}
@@ -47,6 +58,12 @@ func (t *openAIRawStreamTerminalState) ObserveDataLine(payload string) {
 	if payload == "[DONE]" {
 		t.sawDone = true
 		return
+	}
+	if workbuddy {
+		if t.wbGuard == nil {
+			t.wbGuard = &workbuddyStreamGuard{}
+		}
+		t.wbGuard.observePayload(payload)
 	}
 	if usage := gjson.Get(payload, "usage"); usage.Exists() && usage.IsObject() {
 		t.sawUsage = true
@@ -56,16 +73,27 @@ func (t *openAIRawStreamTerminalState) ObserveDataLine(payload string) {
 	}
 	for _, choice := range gjson.Get(payload, "choices").Array() {
 		// finish_reason 为 null 时 String() 返回空串，不算终止。
-		if strings.TrimSpace(choice.Get("finish_reason").String()) != "" {
-			t.sawFinishReason = true
-			return
+		fr := strings.TrimSpace(choice.Get("finish_reason").String())
+		if fr == "" {
+			continue
 		}
+		if workbuddy && isWorkbuddyAbnormalFinishReason(fr) {
+			continue
+		}
+		t.sawFinishReason = true
+		return
 	}
 }
 
 // Terminated 表示上游给出过终止信号。
 func (t *openAIRawStreamTerminalState) Terminated() bool {
-	return t != nil && (t.sawDone || t.sawUsage || t.sawFinishReason)
+	if t == nil {
+		return false
+	}
+	if t.wbGuard != nil && t.wbGuard.failed() {
+		return false
+	}
+	return t.sawDone || t.sawUsage || t.sawFinishReason
 }
 
 // IsTruncated 判定上游是否在任何终止信号之前结束。clientOutputStarted 用于放行
