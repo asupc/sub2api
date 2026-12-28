@@ -305,3 +305,16 @@
   - `cc_upstream_idle.go`：纯新增 `ccUpstreamStreamIdleFor`/`ccUpstreamModelEffort` 等函数，原 `ccUpstreamStreamIdle` 未变；
   - `apicompat/*`：本轮零改动；
   - `frontend/src/constants/platformCatalog.builtin.json`：保留 WorkBuddy `chat_completions` 为 `https://www.workbuddy.cn`。
+
+
+### WorkBuddy 认证生命周期定向移植（2026-12-28）
+
+- **用户指定参考源**：将 `https://github.com/niyouqianma/workbuddy2api-hub` 克隆至 `D:\workbuddy2api-hub`，参考 `b6318da45575244ba9118318f0272c69c357ea82`（v2.9.3，2026-12-28）的 `backend/wb_accounts.py`。只做认证授权范围移植，不改参考仓库，不替换既有 panel 权威基准；`PORTER-BASE`、`UPSTREAM-BASE`、`backend/cmd/server/VERSION` 保持不变。
+- **设备授权连续性**：`pkg/workbuddy/login.go` state 请求增加设备报告三头与 JSON 空体，生成 UUID 并贯穿保存到 `Credentials.DeviceID` / `credentials.device_id`；授权 UA 由当前客户端版本生成，不再固定历史 CLI UA；state 查询值 URL 编码。报告路径、设备名称和 UA 模板均从参考源字节提取，不手抄指纹。
+- **会话上报与心跳**：新增 `pkg/workbuddy/session.go` 与 `service/workbuddy_session_service.go`；`workbuddy_ops_service.go` 注册第 10 项 `session` 任务，复用现有平台任务管理/手动执行界面，默认每分钟评估。首次上报后心跳，支持服务端顶层/嵌套间隔；本地至少 60 秒，最大采用 3600 秒，404/501 退避 30 分钟、网络/5xx 退避 1→2→4→5 分钟，并尊重更长的 `Retry-After`。探测总预算 30 秒、单请求超时 15 秒，沿用账号代理，不引入新刷新路径或新依赖。
+- **失效诊断与恢复**：`extra.wb_session` 仅保存单向指纹、生命周期时间、状态码和失败次数；错误文本脱敏，不落 token/上游正文。普通心跳 401 记 `unauthorized` 并允许现有协调器刷新恢复（不清 RT 拒绝退避）；仅 HTTP 401 加明确吊销证据记 `revoked` 并停止当前凭据心跳，不直接禁用账号。新凭据指纹变化重新上报；重授权重置旧观察；在途旧结果重读后丢弃，晚到旧状态也因指纹不匹配失效；人工禁用、error、shadow、非 OAuth 账号不探测。
+- **修复“假过期”风险**：`pkg/workbuddy/client.go` 不再将无 `invalid_token` 挑战的 HTML 401 中间层拦截页、普通 403 权限拒绝直接判成 RT 终态作废；业务 12153、明确 Bearer `invalid_token` 与非 HTML 认证 401 继续维持已有凭据拒绝保护。更新 `porter_sync_2026_12_26_test.go` 的旧 403 断言并补服务层回归，保证临时拦截不设置账号错误、不写 RT 作废台账。
+- **自动保活与过期时间**：`runKeepalive` 不再调用管理员强刷入口，改为按接近过期窗口协调刷新，不强制每天轮换、不清除 RT 拒绝退避。解析/登录/刷新结合 JWT `exp` 与有效 TTL 取更早到期提示（JWT 只作时间提示，真正鉴权仍由上游完成）；响应秒数在 Duration 转换前检查范围，避免 int64 溢出，兼容刷新响应二层 data 包装，缺省字段保留旧值。保留既有本地锁/Redis owner lease/锁内重读/CAS/独立落库预算，不触碰共享刷新协调器和数据库结构。
+- **测试与文档**：新增 `pkg/workbuddy/session_test.go` 与 `service/workbuddy_session_service_test.go`，覆盖协议头族/设备 ID 连续性、间隔范围、JWT/TTL、刷新中间层误判、报告/心跳顺序、401 恢复与拒绝退避、网络指数退避/Retry-After、明确吊销、在途重授权、禁用账号过滤；更新 ops 注册表测试与登录 UA 断言。运营说明更新 `docs/platform-ops-tasks.md`，来源/差距分析追加 `docs/workbuddy-hub-sync-2026-10-29.md`，`THIRD-PARTY-NOTICES.md` 保留 hub MIT 声明。
+- **验证**：Go 1.27.5 下全量 `go test -tags=unit -timeout=20m ./...` **66 个含测试包全部通过、零失败**；最终增量另跑 WorkBuddy pkg 整包与 session/keepalive/中间层错误服务用例通过；`go build ./...`、`go vet -tags=unit ./...`、`gofmt`、`git diff --check` 通过。前端未改源码，已运行运营任务面板/WorkBuddy 重授权相关 3 个 spec，16 用例通过；未重建嵌入 dist。未部署、未修改真实账号凭据、未发真实模型请求；真实授权掉线频率仍需部署后观察，不能断言此前一定是风控，也不能使已被上游吊销的凭据复活。
+- **上游合并影响**：纯二开 WorkBuddy pkg/service 与文档/声明文件；`oauth_refresh_api.go`、数据库、Go 依赖、其他平台、支付及 en 语言包零变动。无 commit/push。

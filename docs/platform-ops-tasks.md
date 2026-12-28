@@ -19,17 +19,32 @@
 
 ## 任务清单（时刻为账号时区）
 
-### WorkBuddy（`workbuddy_ops_service.go`，7 项）
+### WorkBuddy（`workbuddy_ops_service.go`，10 项）
 
 | 任务 ID | 名称 | 时刻 | 说明 |
 |---|---|---|---|
+| session | 会话上报/心跳 | 默认每分钟评估 | 首次上报会话，后续按上游返回间隔心跳；普通 401 走协调刷新、明确吊销停止心跳；退避见下文 |
 | checkin | 每日签到 | 09, 21 | DailyCheckin（幂等）；成功后刷新余额（解冻 `wb_no_credit` 罚停） |
 | travel | 猫猫旅行 | 09, 21 | 派出 + 领奖闭环 |
 | activity | 活跃上报 | 10 | ReportChatActivity |
-| keepalive | token 保活 | 22 | RefreshToken 空跑 |
+| keepalive | token 到期检查 | 22 | 只在接近过期时协调刷新；不再每天强制轮换、不清除 RT 拒绝退避 |
 | blackcat | 夜猫子 | 23 | 仅夜间窗口内执行 |
 | growth | 成长任务 | 01 | 一键完成（内置 chat_5/first_buddy/black_cat 动作；其余 14 个桌面事件类任务未移植，pkg 层留 ReportChatActivity 扩展通道）；企业账号跳过 |
-| balance | 余额刷新 | 6h 间隔 | → `extra["wb_quota"]`（remain/total/expiring_at） |
+| growth_sweep | 成长任务补领 | 4h 间隔 | 扫描已完成但未领奖的任务 |
+| compensation | 补偿检查领取 | 6h 间隔 | 先查状态，待领才领 |
+| balance | 余额刷新 | 30min 间隔 | → `extra["wb_quota"]`（remain/total/expiring_at） |
+
+#### WorkBuddy 会话生命周期（2026-12-28）
+
+- `session` 使用现有运营任务运行器，默认每分钟评估；仍受运行器 tick、同账号串行任务耗时和平台任务禁用/间隔配置影响，不是硬实时定时器。
+- 设备授权时生成并保存 `credentials.device_id`，会话上报沿用该 ID；旧导入账号没有该字段时使用按 realm/uid 稳定派生的 ID。不会采集或伪造设备风控 token。
+- 认证请求沿用账号代理；不会改写网关转发协议、域名与已有刷新锁/CAS 保护。
+- 状态保存在 `extra.wb_session`，包含 `state`、`reported`、`last_heartbeat_at`、`next_heartbeat_at`、`interval_seconds`、`failures`、HTTP 状态码与业务 code；不记录 token、上游响应正文或请求 ID。
+- 上游心跳间隔支持信封顶层与 `data` 内的 `next_heartbeat_seconds`，解析限制 10–3600 秒；本地至少间隔 60 秒。404/501 退避 30 分钟，网络/5xx 退避 1→2→4→5 分钟，遵守更长的 `Retry-After`。
+- 普通 401 记录为 `unauthorized`，允许一次经过现有协调器的刷新尝试，但不清除已记录的 RT 拒绝退避；本次观察后至少等待 5 分钟。只有 HTTP 401 且结构化 `externalRevocation=true` 或明确吊销文案才记录 `revoked` 并停止当前凭据的心跳，不直接禁用账号。
+- 重授权清空旧心跳状态；token/设备 ID/realm/版本变化使指纹失效，下一轮重新上报。在途旧凭据的观察不覆盖新登录的状态；状态指纹校验也会忽略并发写入的旧观察。
+- 刷新端点不再将无 `invalid_token` 挑战的 HTML 401 拦截页、普通 403 权限拒绝认定为 RT 终态失效；业务 12153、明确 Bearer `invalid_token` 及非 HTML 的认证 401 继续按凭据拒绝处理。此区别仅适用于凭据刷新判定，普通心跳 401 仍不是吊销证据。
+- 管理端账号运营任务可手动执行 `session` 查看结果；手动探测也尊重已记录的心跳退避。`keepalive` 只检查是否需要刷新；管理员“刷新 token”仍保留显式强刷语义。
 
 ### Qoder（`qoder_ops_service.go`，5 项）
 
