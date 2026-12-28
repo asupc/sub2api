@@ -16,12 +16,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
+
 	"sync"
 	"time"
-)
 
-// loginClientUA 设备授权专用 UA（CLI 形态，逐字对齐源项目常量）。
-const loginClientUA = "CLI/2.63.2 CodeBuddy/2.63.2"
+	"github.com/google/uuid"
+)
 
 // loginTTL 授权 state 会话的最长有效期：超时的 state 直接回收
 // （源项目实测 15 分钟；防「开弹窗走开」的 state 滞留）。
@@ -45,8 +47,9 @@ var loginEndpointsFn = loginEndpoints
 
 // loginSession 进行中的设备授权会话。
 type loginSession struct {
-	created time.Time
-	realm   string
+	created  time.Time
+	realm    string
+	deviceID string
 }
 
 // DeviceLogin OAuth 设备授权管理器：进程内 state 会话表（map+mutex）。
@@ -74,7 +77,8 @@ func (d *DeviceLogin) Start(ctx context.Context, realm string) (authURL string, 
 		realm = RealmCN
 	}
 	epState, _, _, origin := loginEndpointsFn(realm)
-	data, _, err := d.doJSON(ctx, http.MethodPost, epState, "", nil, origin)
+	deviceID := uuid.NewString()
+	data, _, err := d.doJSON(ctx, http.MethodPost, epState, "", strings.NewReader("{}"), origin, deviceID)
 	if err != nil {
 		return "", "", fmt.Errorf("auth state: %w", err)
 	}
@@ -92,7 +96,7 @@ func (d *DeviceLogin) Start(ctx context.Context, realm string) (authURL string, 
 			delete(d.sessions, s)
 		}
 	}
-	d.sessions[st.State] = loginSession{created: d.nowTime(), realm: realm}
+	d.sessions[st.State] = loginSession{created: d.nowTime(), realm: realm, deviceID: deviceID}
 	d.mu.Unlock()
 	return st.AuthURL, st.State, nil
 }
@@ -120,7 +124,7 @@ func (d *DeviceLogin) Poll(ctx context.Context, state string) (*Credentials, err
 	}
 	_, epToken, epAcct, origin := loginEndpointsFn(sess.realm)
 
-	tokRaw, _, err := d.doJSON(ctx, http.MethodGet, epToken+state, "", nil, origin)
+	tokRaw, _, err := d.doJSON(ctx, http.MethodGet, epToken+url.QueryEscape(state), "", nil, origin)
 	if err != nil {
 		// pending / 未完成：调用方继续轮询。
 		return nil, nil
@@ -141,7 +145,7 @@ func (d *DeviceLogin) Poll(ctx context.Context, state string) (*Credentials, err
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	if acctRaw, _, aerr := d.doJSON(ctx, http.MethodGet, epAcct+state, tok.AccessToken, nil, origin); aerr == nil {
+	if acctRaw, _, aerr := d.doJSON(ctx, http.MethodGet, epAcct+url.QueryEscape(state), tok.AccessToken, nil, origin); aerr == nil {
 		_ = json.Unmarshal(acctRaw, &acct)
 	}
 	if acct.UID == "" {
@@ -155,8 +159,9 @@ func (d *DeviceLogin) Poll(ctx context.Context, state string) (*Credentials, err
 
 	cred := &Credentials{
 		AccessToken:  tok.AccessToken,
+		DeviceID:     sess.deviceID,
 		RefreshToken: tok.RefreshToken,
-		ExpiresAt:    d.nowTime().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix(),
+		ExpiresAt:    tokenExpiry(tok.AccessToken, tok.ExpiresIn, d.nowTime(), 0),
 		Domain:       tok.Domain,
 		Realm:        sess.realm,
 		UID:          acct.UID,
@@ -172,7 +177,7 @@ func (d *DeviceLogin) Poll(ctx context.Context, state string) (*Credentials, err
 // doJSON 发一次登录域 JSON 请求并解信封（与主客户端 doJSON 同语义但独立超时与头）。
 // 返回 (data, httpStatus, error)；HTTP >= 300 或业务 code != 0 时带 status 返回错误
 // （Poll 据此把 pending 与真错误都按「未完成」处理，Start 则直接报错）。
-func (d *DeviceLogin) doJSON(ctx context.Context, method, fullURL, bearer string, body io.Reader, origin string) (json.RawMessage, int, error) {
+func (d *DeviceLogin) doJSON(ctx context.Context, method, fullURL, bearer string, body io.Reader, origin string, deviceID ...string) (json.RawMessage, int, error) {
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
 	if err != nil {
 		return nil, 0, err
@@ -183,7 +188,14 @@ func (d *DeviceLogin) doJSON(ctx context.Context, method, fullURL, bearer string
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Referer", origin+"/")
-	req.Header.Set("User-Agent", loginClientUA)
+	realm := RealmCN
+	if origin == originRefererGlobal {
+		realm = RealmGlobal
+	}
+	req.Header.Set("User-Agent", authUserAgent(Credentials{Realm: realm}))
+	if len(deviceID) > 0 {
+		deviceReportHeaders(req, deviceID[0])
+	}
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}

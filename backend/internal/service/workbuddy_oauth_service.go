@@ -143,7 +143,7 @@ func (s *WorkbuddyOAuthService) sweepLoginSessionsLocked(now time.Time) {
 // WorkbuddySessionStrikesResetExtra 重新授权成功后清零 session dead 容忍计数。
 // 调用方把返回值交给 UpdateAccountExtra（key 级合并，不影响其它运营字段）。
 func WorkbuddySessionStrikesResetExtra() map[string]any {
-	return map[string]any{workbuddySessionStrikesExtraKey: 0}
+	return map[string]any{workbuddySessionStrikesExtraKey: 0, workbuddySessionExtraKey: nil}
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +289,7 @@ func (s *WorkbuddyOAuthService) RefreshAccountToken(ctx context.Context, account
 	if s == nil || s.refreshAPI == nil {
 		return nil, infraerrors.New(http.StatusServiceUnavailable, "WORKBUDDY_OAUTH_REFRESH_UNAVAILABLE", "WorkBuddy refresh coordinator is unavailable")
 	}
-	// 手动刷新入口（管理员点击刷新 / 请求路径 401 强刷 / 保活任务经 RefreshAccountToken）：
+	// 手动刷新入口（管理员点击刷新 / 请求路径 401 强刷）：
 	// 清除旧退避后正常尝试（Refresh 内按 force 标记同样跳过退避拦截），成功则不再写入退避。
 	s.clearWorkbuddyRTBackoff(ctx, account)
 	result, err := s.refreshAPI.RefreshIfNeeded(withWorkbuddyForcedRefresh(ctx), account, s.refresher, 0)

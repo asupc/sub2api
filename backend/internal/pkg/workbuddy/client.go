@@ -212,9 +212,10 @@ func checkinMeterPaths(cred Credentials) []string {
 
 // apiEnvelope 上游统一信封：{code, msg, data}，code != 0 视为业务错误。
 type apiEnvelope struct {
-	Code int             `json:"code"`
-	Msg  string          `json:"msg"`
-	Data json.RawMessage `json:"data"`
+	NextHeartbeatSeconds json.RawMessage `json:"next_heartbeat_seconds"`
+	Code                 int             `json:"code"`
+	Msg                  string          `json:"msg"`
+	Data                 json.RawMessage `json:"data"`
 }
 
 // truncate 截断长文本（错误信息透出用）。
@@ -252,13 +253,16 @@ func (c *Client) doJSONRaw(ctx context.Context, req *http.Request) (apiEnvelope,
 	if err != nil {
 		return zero, nil, fmt.Errorf("read body: %w", err)
 	}
+	retryAfter, _ := ParseRetryAfter(resp.Header)
 	if resp.StatusCode >= 400 {
 		kind := classifyString(resp.StatusCode, string(raw))
 		wwwAuth := truncate(strings.TrimSpace(resp.Header.Get("WWW-Authenticate")), 160)
 		return zero, raw, &Error{
 			Kind: kind, Status: resp.StatusCode,
 			Msg: truncate(string(raw), 200), RawBody: truncate(string(raw), 512),
-			WWWAuthenticate: wwwAuth, Bare500: IsBareServer500(resp.StatusCode, raw),
+			RetryAfter:      retryAfter,
+			WWWAuthenticate: wwwAuth,
+			Bare500:         IsBareServer500(resp.StatusCode, raw),
 		}
 	}
 	var env apiEnvelope
@@ -274,6 +278,7 @@ func (c *Client) doJSONRaw(ctx context.Context, req *http.Request) (apiEnvelope,
 			Kind: kind, Status: resp.StatusCode,
 			Msg:             fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160)),
 			RawBody:         truncate(string(raw), 512),
+			RetryAfter:      retryAfter,
 			WWWAuthenticate: truncate(strings.TrimSpace(resp.Header.Get("WWW-Authenticate")), 160),
 		}
 	}
@@ -281,7 +286,7 @@ func (c *Client) doJSONRaw(ctx context.Context, req *http.Request) (apiEnvelope,
 }
 
 // RefreshTokenRejectedError identifies an explicit rejection by the refresh endpoint
-// (business code 12153 or non-transient HTTP 401/403).
+// (business code 12153, credential-shaped 401, or an explicit token challenge).
 type RefreshTokenRejectedError struct {
 	Code int
 	// Msg 可选的上游原始 msg / HTTP 状态说明（含 WWW-Authenticate 诊断），Error() 附带透出。
@@ -301,14 +306,15 @@ func (e *RefreshTokenRejectedError) Error() string {
 //
 // 端点：POST {chatBase}/v2/plugin/auth/token/refresh，头见 RefreshHeaders
 // （X-Refresh-Token + X-Auth-Refresh-Source: plugin）。
-// 响应缺 accessToken 视为刷新失败（需重新登录）；expiresIn 缺省保留旧过期时间
+// 响应缺 accessToken 视为刷新失败；过期时间优先取 JWT exp 与有效 expiresIn 的更早者，
+// 两者都缺省时保留旧过期时间
 // （防刷新风暴），超过 10 年按脏值处理同样保留旧值。
 func (c *Client) RefreshToken(ctx context.Context, cred Credentials) (Credentials, error) {
 	if strings.TrimSpace(cred.RefreshToken) == "" {
 		return cred, fmt.Errorf("no refreshToken")
 	}
 	endpoint := c.chatBase(cred) + refreshTokenPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader("{}"))
 	if err != nil {
 		return cred, err
 	}
@@ -330,9 +336,17 @@ func (c *Client) RefreshToken(ctx context.Context, cred Credentials) (Credential
 		if codeStr == `12153` || codeStr == `"12153"` {
 			return cred, &RefreshTokenRejectedError{Code: 12153, Msg: response.Msg}
 		}
-		// HTTP 401/403（非 5xx/407 临时故障、非传输层网络错误）同样属于 refresh_token
-		// 被吊销/凭据拒绝（trae 606e440f 口径：12153 / 401 / 403 同族），保留原始 code/msg。
-		if isUpstreamErr && (upstream.Status == http.StatusUnauthorized || upstream.Status == http.StatusForbidden) {
+		// HTML 401 from an intermediary and a generic 403 are not evidence
+		// that a refresh token is dead. A Bearer invalid_token challenge still
+		// outranks the HTML guard (APISIX uses this shape for real rejections).
+		challenge := ""
+		if isUpstreamErr {
+			challenge = strings.ToLower(upstream.WWWAuthenticate)
+		}
+		badToken := strings.Contains(challenge, "invalid_token") || strings.Contains(challenge, "invalid-token")
+		html := strings.Contains(strings.ToLower(string(raw)), "<html") || strings.Contains(strings.ToLower(string(raw)), "<!doctype html")
+		credential401 := isUpstreamErr && upstream.Status == http.StatusUnauthorized && !html
+		if isUpstreamErr && (upstream.Status == http.StatusUnauthorized || upstream.Status == http.StatusForbidden) && (badToken || credential401) {
 			code := upstream.Status
 			if codeStr != "" {
 				var n int
@@ -352,6 +366,13 @@ func (c *Client) RefreshToken(ctx context.Context, cred Credentials) (Credential
 		return cred, err
 	}
 	data := env.Data
+	// Some gateway deployments wrap a second data envelope.
+	var wrapped struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(data, &wrapped) == nil && len(wrapped.Data) > 0 && string(wrapped.Data) != "null" {
+		data = wrapped.Data
+	}
 	var tok struct {
 		AccessToken  string `json:"accessToken"`
 		RefreshToken string `json:"refreshToken"`
@@ -369,10 +390,8 @@ func (c *Client) RefreshToken(ctx context.Context, cred Credentials) (Credential
 	if tok.Domain != "" {
 		out.Domain = tok.Domain
 	}
-	// 缺省保留旧过期时间（实测响应恒带 expiresIn=5184000 即 60d；缺省分支纯防御）。
-	if tok.ExpiresIn > 0 && time.Duration(tok.ExpiresIn)*time.Second < refreshTokenExpiresInMax {
-		out.ExpiresAt = c.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
-	}
+	// JWT 到期提示与 TTL 取更早值；秒数转换前做范围检查，避免 Duration 溢出。
+	out.ExpiresAt = tokenExpiry(tok.AccessToken, tok.ExpiresIn, c.Now(), cred.ExpiresAt)
 	return out, nil
 }
 

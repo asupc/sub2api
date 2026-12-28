@@ -26,7 +26,8 @@ func TestWorkbuddyOpsService_TaskRegistryMatchesSpec(t *testing.T) {
 	for _, task := range svc.Tasks() {
 		byID[task.ID] = task
 	}
-	require.Len(t, byID, 9)
+	require.Len(t, byID, 10)
+	require.Equal(t, time.Minute, byID["session"].Interval)
 
 	require.Equal(t, []int{9, 21}, byID["checkin"].Hours)
 	require.True(t, byID["checkin"].IncludeDisabled)

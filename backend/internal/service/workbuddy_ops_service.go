@@ -12,7 +12,7 @@ package service
 //	checkin   每日签到   09,21  DailyCheckin（幂等）+ 成功后刷新余额快照（含恢复判定）
 //	travel    猫猫旅行   09,21  RunTravelRound（领奖/派出/领养单趟闭环）
 //	activity  活跃上报   10     ReportChatActivity（点亮 growth 连登 / first_buddy 门槛）
-//	keepalive token 保活 22     RefreshToken 空跑（企业账号同样适用）
+//	keepalive token 保活 22     按到期窗口协调刷新（不清 RT 拒绝退避）
 //	blackcat  夜猫子     23     InNightWindow 才 RunNightChats 补足差额
 //	growth    成长任务   01     AcceptPendingGrowthTasks + 内置动作（chat_5/first_buddy/black_cat）
 //	balance   余额刷新   30m    UserResourceDetailedWithExpiry → extra["wb_quota"]（积分中心 30m 水位）
@@ -23,6 +23,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -82,6 +83,13 @@ func NewWorkbuddyOpsService(accountRepo AccountRepository, oauthService *Workbud
 // buildTasks 组装任务注册表（RunOne 只做单账号动作，状态记录由 RunPlatformOpsTask 统一处理）。
 func (s *WorkbuddyOpsService) buildTasks() []PlatformOpsTask {
 	return []PlatformOpsTask{
+		{
+			ID:       "session",
+			Platform: PlatformWorkbuddy,
+			Name:     "会话上报/心跳",
+			Interval: time.Minute,
+			RunOne:   s.runSession,
+		},
 		{
 			ID:              "checkin",
 			Platform:        PlatformWorkbuddy,
@@ -287,6 +295,14 @@ func (s *WorkbuddyOpsService) maybeRunCreditRetention(now time.Time) {
 //   - Hours 任务：最近一个已到计划触发点晚于 LastRun 即到期（跨日自然重置）；
 //   - Interval 任务：距 LastRun 超过间隔（LastRun 零值 = 首跑到期）。
 func (s *WorkbuddyOpsService) taskDue(account *Account, task PlatformOpsTask, now time.Time) bool {
+	if task.ID == "session" {
+		if !workbuddySessionDue(account, now) {
+			return false
+		}
+		// A platform override may slow probes down, never speed up upstream timing.
+		last := LoadOpsState(account, task.ID).LastRun
+		return task.Interval <= time.Minute || last.IsZero() || !now.Before(last.Add(task.Interval))
+	}
 	entry := LoadOpsState(account, task.ID)
 	if !entry.NextRun.IsZero() {
 		return !now.Before(entry.NextRun)
@@ -439,13 +455,20 @@ func (s *WorkbuddyOpsService) runActivity(ctx context.Context, account *Account)
 	return "", nil
 }
 
-// runKeepalive token 保活：RefreshToken 空跑并写回新凭据（企业账号同样适用）。
+// runKeepalive 自动保活：只在接近到期时协调刷新，不清退避、不强制每日轮换。
 func (s *WorkbuddyOpsService) runKeepalive(ctx context.Context, account *Account) (string, error) {
-	_, err := s.oauthService.RefreshAccountToken(ctx, account)
+	if s.oauthService == nil || s.oauthService.refreshAPI == nil {
+		return "", errors.New("WorkBuddy refresh coordinator is unavailable")
+	}
+	// Automatic keepalive must not clear rejection backoff or force daily rotation.
+	result, err := s.oauthService.refreshAPI.RefreshIfNeeded(ctx, account, s.oauthService.refresher, workbuddyRefreshEarlyWindow)
 	if err != nil {
 		return "", fmt.Errorf("keepalive refresh: %w", err)
 	}
-	return "", nil
+	if result.LockHeld {
+		return "refresh already in progress", nil
+	}
+	return "token checked; refresh only when due", nil
 }
 
 // runBlackcat 夜猫子：仅在 23:00–08:00 计数窗口内补足差额对话，窗口外视为成功跳过。

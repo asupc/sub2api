@@ -503,7 +503,12 @@ func TestRefreshTokenRejected401403AndTransient(t *testing.T) {
 		{"12153 http400", 400, `{"code":12153,"msg":"expired"}`, "", true, 12153},
 		{"bare 401 html", 401, `<html>401 Authorization Required</html>`, `Bearer error="invalid_token"`, true, 401},
 		{"403 with code", 403, `{"code":12153,"msg":"forbidden session"}`, "", true, 12153},
-		{"403 other code", 403, `{"code":14099,"msg":"denied"}`, "", true, 14099},
+		// Hub authentication handling: an ordinary permission denial is not a dead RT.
+		{"403 other code", 403, `{"code":14099,"msg":"denied"}`, "", false, 0},
+		{"401 intermediary html", 401, `<html>401 Authorization Required</html>`, "", false, 0},
+		{"401 doctype html", 401, `<!DOCTYPE html><title>Unauthorized</title>`, "", false, 0},
+		{"403 intermediary html", 403, `<html>Forbidden</html>`, "", false, 0},
+		{"403 explicit challenge", 403, `<html>Forbidden</html>`, `Bearer error="invalid_token"`, true, 403},
 		{"401 no code json", 401, `{"message":"Unauthorized"}`, "", true, 401},
 		{"500 transient", 500, `upstream error`, "", false, 0},
 		{"502 transient", 502, `bad gateway`, "", false, 0},

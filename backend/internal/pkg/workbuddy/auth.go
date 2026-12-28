@@ -31,6 +31,8 @@ type Credentials struct {
 	Nickname     string `json:"nickname"`
 	// DeviceToken 设备风控 Token（X-Device-Token 头）。登录时上游签发；空则不注入该头。
 	DeviceToken string `json:"device_token"`
+	// DeviceID is the stable identity created during device authorization.
+	DeviceID string `json:"device_id"`
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与 X-IDE-Version）。
 	// 空 = 按 realm 内置默认（CN 5.13.2 / global 5.13.4，见 headers.go）。
 	ClientVersion string `json:"client_version"`
@@ -59,6 +61,7 @@ func ParseCredentials(m map[string]string) (Credentials, error) {
 		Domain:        strings.TrimSpace(m["domain"]),
 		Nickname:      m["nickname"],
 		DeviceToken:   strings.TrimSpace(m["device_token"]),
+		DeviceID:      strings.TrimSpace(m["device_id"]),
 		ClientVersion: strings.TrimSpace(m["client_version"]),
 		CLIVersion:    strings.TrimSpace(m["cli_version"]),
 		UserAgent:     strings.TrimSpace(m["user_agent"]),
@@ -74,6 +77,9 @@ func ParseCredentials(m map[string]string) (Credentials, error) {
 		} else {
 			c.ExpiresAt = n
 		}
+	}
+	if exp := jwtExpiry(c.AccessToken); exp > 0 && (c.ExpiresAt <= 0 || exp < c.ExpiresAt) {
+		c.ExpiresAt = exp
 	}
 	if c.AccessToken == "" {
 		return Credentials{}, errEmptyAccessToken
@@ -101,6 +107,9 @@ func (c Credentials) ToMap() map[string]string {
 	}
 	if c.Nickname != "" {
 		m["nickname"] = c.Nickname
+	}
+	if c.DeviceID != "" {
+		m["device_id"] = c.DeviceID
 	}
 	if c.DeviceToken != "" {
 		m["device_token"] = c.DeviceToken
@@ -194,4 +203,43 @@ func (c Credentials) NeedsRefresh(within time.Duration, now time.Time) bool {
 func isGlobalDomain(d string) bool {
 	d = strings.ToLower(strings.TrimSpace(d))
 	return d == "workbuddy.ai" || strings.HasSuffix(d, ".workbuddy.ai")
+}
+
+// jwtExpiry reads only the expiry hint; upstream remains responsible for JWT verification.
+func jwtExpiry(token string) int64 {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 || len(parts[1]) > 64*1024 {
+		return 0
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return 0
+	}
+	var claims struct {
+		Exp json.Number `json:"exp"`
+	}
+	if json.Unmarshal(raw, &claims) != nil {
+		return 0
+	}
+	exp, err := claims.Exp.Int64()
+	if err != nil || exp <= 0 {
+		return 0
+	}
+	return exp
+}
+
+// tokenExpiry prefers the earlier JWT/TTL hint and validates seconds before
+// converting to Duration (untrusted int64 values must not overflow).
+func tokenExpiry(token string, expiresIn int64, now time.Time, fallback int64) int64 {
+	exp := jwtExpiry(token)
+	if expiresIn > 0 && expiresIn < int64(refreshTokenExpiresInMax/time.Second) {
+		ttl := now.Unix() + expiresIn
+		if exp == 0 || ttl < exp {
+			exp = ttl
+		}
+	}
+	if exp > 0 {
+		return exp
+	}
+	return fallback
 }

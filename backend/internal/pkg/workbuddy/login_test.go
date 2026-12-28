@@ -31,8 +31,8 @@ func (f *fakeUpstreamLogin) handler(t *testing.T) http.Handler {
 		if r.URL.Query().Get("platform") != "CLI" {
 			t.Errorf("state 端点应带 platform=CLI，got %q", r.URL.RawQuery)
 		}
-		if r.Header.Get("User-Agent") != loginClientUA {
-			t.Errorf("登录 UA=%q want %q", r.Header.Get("User-Agent"), loginClientUA)
+		if r.Header.Get("User-Agent") != authUserAgent(Credentials{Realm: RealmCN}) {
+			t.Errorf("登录 UA=%q want %q", r.Header.Get("User-Agent"), authUserAgent(Credentials{Realm: RealmCN}))
 		}
 		writeJSON(w, `{"code":0,"msg":"ok","data":{"state":"st-123","authUrl":"https://auth.example/xyz"}}`)
 	})
