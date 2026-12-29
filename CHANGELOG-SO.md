@@ -318,3 +318,14 @@
 - **测试与文档**：新增 `pkg/workbuddy/session_test.go` 与 `service/workbuddy_session_service_test.go`，覆盖协议头族/设备 ID 连续性、间隔范围、JWT/TTL、刷新中间层误判、报告/心跳顺序、401 恢复与拒绝退避、网络指数退避/Retry-After、明确吊销、在途重授权、禁用账号过滤；更新 ops 注册表测试与登录 UA 断言。运营说明更新 `docs/platform-ops-tasks.md`，来源/差距分析追加 `docs/workbuddy-hub-sync-2026-10-29.md`，`THIRD-PARTY-NOTICES.md` 保留 hub MIT 声明。
 - **验证**：Go 1.27.5 下全量 `go test -tags=unit -timeout=20m ./...` **66 个含测试包全部通过、零失败**；最终增量另跑 WorkBuddy pkg 整包与 session/keepalive/中间层错误服务用例通过；`go build ./...`、`go vet -tags=unit ./...`、`gofmt`、`git diff --check` 通过。前端未改源码，已运行运营任务面板/WorkBuddy 重授权相关 3 个 spec，16 用例通过；未重建嵌入 dist。未部署、未修改真实账号凭据、未发真实模型请求；真实授权掉线频率仍需部署后观察，不能断言此前一定是风控，也不能使已被上游吊销的凭据复活。
 - **上游合并影响**：纯二开 WorkBuddy pkg/service 与文档/声明文件；`oauth_refresh_api.go`、数据库、Go 依赖、其他平台、支付及 en 语言包零变动。无 commit/push。
+
+
+### Trae CN agent v3 工具列表 4011/U002 定向修复（2026-12-29）
+
+- **来源与范围**：用户确认仅移植 `NextAgentX/qoder-trae-workbuddy-switch` 的 PR #379，来源提交 `6bc5d75b5f438f198ce3688a9e41188854742509`（`fix(trae): agent v3 available_tool_list 固定 16 项，修复 CN 403 access_rejected`）。从 GitHub 获取固定提交的 `crates/buddy-switch-gateway/src/trae/agent_v3.rs` 至系统临时目录作只读参考；没有修改源仓库，没有同步其余平台/桌面功能。`PORTER-BASE` 保持 Trae `c985474cb22ab6b26209d433c0ca8583fa9db022` 不变：本次为单项定向移植，不表示其余增量已经全部评估或处理；`UPSTREAM-BASE`、`backend/cmd/server/VERSION` 均不变。
+- **请求体修复**：`pkg/trae/agent_v3_body.go` 的 `available_tool_list` 不再固定为空数组；从经过既有 `tools`/`tool_choice` 过滤后的真实工具名生成 `client_<name>`，去空白/去重并保留顺序，不足 16 项按索引补占位名，超过 16 项不截断。无工具及 `tool_choice=none` 同样补齐清单；占位名不进入 `mcp_tool_list` / `mcp_tool_name`、声明工具集合或提示词。槽位数与占位前缀通过脚本从固定来源字节提取到 `agent_v3_const.go`，并核对前缀字节一致。
+- **响应过滤**：`pkg/trae/agent_v3_sse.go` 在既有工具解包和名称归一后丢弃占位前缀调用，涵盖直接调用及 `run_mcp` 包装调用；保留真实工具调用、文本、SSE 终态及错误处理。不改 v3 优先窗口/回退条件、凭据、版本头、封装协议、账号处罚策略或共享网关漏斗。
+- **回归覆盖**：新增 `pkg/trae/agent_v3_available_tools_test.go`，覆盖 0/1/9/10/15/16/17/32 项、空白/重复、JSON 出站结构、无工具/禁用工具/指定工具/大工具列表、直接与包装占位调用过滤、1/7/4096 字节分片、仅占位及占位与真实调用混合的 SOLO 聚合。扩充 `service/openai_gateway_trae_agent_v3_test.go`，核验优先路径无工具与普通 403 回退有工具时的实际加封请求清单，并确认回退响应只保留真实工具。
+- **验证**：使用本机已缓存的 Go 1.27.5 工具链（系统默认 Go 1.27.4，未改项目配置/依赖）。Trae pkg 整包与 service 的 Trae 定向测试通过；最终 `go test -json -tags=unit -timeout=10m -failfast ./...` **66 个含测试包通过、零失败**，`go build ./...`、`go vet -tags=unit ./...`、`gofmt` 与 `git diff --check` 通过。另用临时 Go overlay 恢复“空工具列表/不过滤占位调用”的旧行为，确认新增请求体与流测试均按预期失败，未回写工作区。首轮全量曾出现一次 service 包失败；保存 JSON 结果后 service 整包重测及最终全量复测均通过，未为此修改其他代码，也未宣称已经定位该次失败原因。前端无改动，未重建 dist。
+- **限制与许可**：没有调用真实 Trae 账号、修改真实凭据或部署；这只修复空工具清单对应的已知触发路径，不能保证解决所有 U002，上游 #387 仍报告修复后存在其他会话相关复现。沿用 `THIRD-PARTY-NOTICES.md` 中 Trae 衍生代码的 PolyForm Noncommercial 1.0.0 声明。
+- **上游合并影响**：仅二开 Trae pkg 源码、对应 pkg/service 测试和本变更记录；共享网关、其他平台、数据库、依赖、前端、支付与 en 语言包均未修改。未 commit/push。
