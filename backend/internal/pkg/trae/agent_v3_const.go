@@ -15,8 +15,11 @@ const (
 	v3EnvIDEVersion              = "BUDDY_SWITCH_TRAE_V3_IDE_VERSION"
 	v3EnvIDEVersionCode          = "BUDDY_SWITCH_TRAE_V3_IDE_VERSION_CODE"
 	v3EnvReasoningEffort         = "BUDDY_SWITCH_TRAE_REASONING_EFFORT"
-	v3ToolNoteFormat             = "Available tools: %s.\nOnly these can be run in this conversation. Call one through run_mcp, with server_name \"client\" and tool_name exactly as written here. A call to any other name fails, even if an earlier turn made one."
-	v3ToolResultFollowupNote     = "[System] The tool result(s) above are the completed results of the tool calls made for this turn. Do NOT call the same tool with the same arguments again. If you now have enough information to answer the user, reply directly in plain text."
+	// Tool slots/prefix extracted from upstream 6bc5d75b (PR #379).
+	v3AvailableToolSlots     = 16
+	v3ToolSlotPrefix         = "__trae_client_tool_slot_"
+	v3ToolNoteFormat         = "Available tools: %s.\nOnly these can be run in this conversation. Call one through run_mcp, with server_name \"client\" and tool_name exactly as written here. A call to any other name fails, even if an earlier turn made one."
+	v3ToolResultFollowupNote = "[System] The tool result(s) above are the completed results of the tool calls made for this turn. Do NOT call the same tool with the same arguments again. If you now have enough information to answer the user, reply directly in plain text."
 )
 
 // AgentV3Path 是 Trae CN agent v3 任务创建端点路径（拼在 upstream base 后）。

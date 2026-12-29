@@ -363,7 +363,7 @@ func (p *v3Parser) renderCall(call v3Call) (map[string]any, bool) {
 	}
 
 	name = p.declaredName(name)
-	if strings.TrimSpace(name) == "" {
+	if strings.TrimSpace(name) == "" || strings.HasPrefix(name, v3ToolSlotPrefix) {
 		return nil, false
 	}
 	id := call.id

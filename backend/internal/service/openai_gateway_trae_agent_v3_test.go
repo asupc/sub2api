@@ -454,6 +454,12 @@ func TestTraeAgentV3PreferredWindowHit(t *testing.T) {
 	plain, err := trae.UnsealAgentV3Payload(capturedBody, capturedPin, capturedAt)
 	require.NoError(t, err)
 	require.NotEmpty(t, plain)
+	available := gjson.GetBytes(plain, "available_tool_list").Array()
+	require.Len(t, available, 16, "sealed no-tools requests must still have 16 slots")
+	for i, label := range available {
+		require.Equal(t, fmt.Sprintf("__trae_client_tool_slot_%d", i), label.String())
+	}
+	require.Empty(t, gjson.GetBytes(plain, "mcp_tool_list").Array(), "padding must not become executable MCP tools")
 
 	// pipe 流出的 SOLO SSE 可被既有 AggregateWithOptions 消费
 	agg, upErr, _ := trae.AggregateWithOptions(resp.Body, "c1", "glm-5.3", false)
@@ -497,6 +503,7 @@ func TestTraeAgentV3FallbackOn403SuccessRecordsPreferenceAndTools(t *testing.T) 
 	template, prepared := newTraeChatTemplateReq(t, account, raw)
 
 	v3ToolSSE := "event: output\ndata: {\"response\":\"正在查询\"}\n\n" +
+		"event: tool_call\ndata: {\"id\":\"padding\",\"name\":\"__trae_client_tool_slot_1\",\"args\":{}}\n\n" +
 		"event: tool_call\ndata: {\"toolcall_id\":\"c1\",\"tool_name\":\"run_mcp\",\"arguments\":\"{\\\"tool_name\\\":\\\"client_get_weather\\\",\\\"args\\\":\"}\n\n" +
 		"event: tool_call\ndata: {\"toolcall_id\":\"c1\",\"arguments\":\"{\\\"city\\\":\\\"SZ\\\"}}\"}\n\n" +
 		"event: token_usage\ndata: {\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}\n\n" +
@@ -508,6 +515,15 @@ func TestTraeAgentV3FallbackOn403SuccessRecordsPreferenceAndTools(t *testing.T) 
 	runner := newV3RunnerForTest(prefs, nowMs, func(req *http.Request) (*http.Response, error) {
 		paths = append(paths, req.URL.Path)
 		if req.URL.Path == trae.AgentV3Path {
+			sealed, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			plain, err := trae.UnsealAgentV3Payload(string(sealed), req.Header.Get("X-Request-Pin"), req.Header.Get("X-Requested-At"))
+			require.NoError(t, err)
+			available := gjson.GetBytes(plain, "available_tool_list").Array()
+			require.Len(t, available, 16, "403 fallback must send the padded tool list")
+			require.Equal(t, "client_get_weather", available[0].String())
+			require.Equal(t, "__trae_client_tool_slot_15", available[15].String())
+			require.Equal(t, available[0].String(), gjson.GetBytes(plain, "mcp_tool_list.0.tools.0.full_label").String())
 			return httpResp(200, v3ToolSSE), nil
 		}
 		return httpResp(403, testV3AccessRejectedBody), nil

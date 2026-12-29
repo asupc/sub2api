@@ -89,6 +89,30 @@ func offeredV3Tools(raw map[string]any) []offeredV3Tool {
 	return out
 }
 
+// availableV3ToolList mirrors upstream available_tool_list_for_upstream (#379).
+// Keep real MCP labels in declaration order and pad the list to at least 16 slots;
+// never expose the padding as executable tools or truncate a larger real tool list.
+func availableV3ToolList(toolNames []string) []string {
+	names := make([]string, 0, max(v3AvailableToolSlots, len(toolNames)))
+	seen := make(map[string]bool, len(toolNames))
+	for _, name := range toolNames {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		label := "client_" + name
+		if seen[label] {
+			continue
+		}
+		seen[label] = true
+		names = append(names, label)
+	}
+	for len(names) < v3AvailableToolSlots {
+		names = append(names, fmt.Sprintf("%s%d", v3ToolSlotPrefix, len(names)))
+	}
+	return names
+}
+
 // marshalV3JSON 与 serde_json::to_string 对齐：紧凑、不转义 HTML 字符（< > &）。
 func marshalV3JSON(v any) string {
 	var buf bytes.Buffer
@@ -461,7 +485,7 @@ func BuildAgentV3Body(raw map[string]any, prepared map[string]any, opts AgentV3O
 		},
 		"history_id_list":      []any{},
 		"missing_history":      nil,
-		"available_tool_list":  []any{},
+		"available_tool_list":  availableV3ToolList(toolNames),
 		"mcp_tool_list":        mcpToolList,
 		"mcp_tool_name":        mcpToolName,
 		"render_context":       map[string]any{"variables": renderVarsText, "references": map[string]any{}},
